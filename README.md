@@ -292,6 +292,24 @@ job's MLflow metrics exactly (2,497 alerts, 0.4529, 0.7104).
 
 ---
 
+## Dashboard
+
+An AI/BI dashboard deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
+`dashboards/build_dashboard.py` so every query lives in code and can be tested on the warehouse first).
+Model metrics come from the out-of-time test window only; the training period would flatter them.
+
+![Fraud AI Lakehouse dashboard](docs/screenshots/04-dashboard.png)
+
+What it shows, all re-computed from `gold.scored_transactions`:
+
+- On the test window the model flags **93.5% of the fraud value** with 45.3% precision and 71% recall
+- Fraud keeps a steady pace of about 250 cases a day while legit volume drops from ~400K to ~20K a day after
+  Jan 17, which is why the test window has a much higher fraud rate than training
+- Most alerts are driven by the amount compared with what the destination usually receives
+- Data quality: 16 rows quarantined, and the two balance rules fail on 25.7% and 32.2% of the rows
+
+---
+
 ## Repository layout
 
 ```
@@ -303,6 +321,7 @@ src/fraud_lakehouse/      Python package (wheel): timeline, split, customer CDC 
 src/fraud_lakehouse/ml/   features, cost metrics, MLflow pyfunc model, training job
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
+dashboards/               AI/BI dashboard: queries, generator, .lvdash.json
 .github/workflows/ci.yml  lint, tests, bundle validate/deploy
 ```
 
@@ -344,7 +363,8 @@ Tests: `uv run pytest`
 - [ ] LLM alert triage and dispute extraction with `ai_query`, cost and cache tracking
 - [ ] MLflow GenAI evaluation as a CI gate
 - [ ] Governance: masks, tags, lineage
-- [ ] AI/BI dashboard and monitoring (data quality, drift, LLM cost)
+- [x] AI/BI dashboard: fraud, model performance, data quality
+- [ ] Monitoring: drift and LLM cost panels
 - [ ] Investigator agent (tool calling + vector search) and Genie space
 
 ---

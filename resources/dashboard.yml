@@ -1,0 +1,12 @@
+variables:
+  warehouse_id:
+    description: SQL warehouse that runs the dashboard queries
+    lookup:
+      warehouse: Serverless Starter Warehouse
+
+resources:
+  dashboards:
+    fraud_overview:
+      display_name: Fraud AI Lakehouse
+      file_path: ../dashboards/fraud_overview.lvdash.json
+      warehouse_id: ${var.warehouse_id}

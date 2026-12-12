@@ -1,0 +1,645 @@
+{
+  "datasets": [
+    {
+      "name": "kpi",
+      "displayName": "Headline numbers",
+      "queryLines": [
+        "SELECT\n",
+        "  count(*) AS transactions,\n",
+        "  sum(is_fraud) AS fraud_cases,\n",
+        "  count_if(is_alert) AS alerts,\n",
+        "  count_if(is_alert AND step > 600 AND is_fraud = 1) / count_if(is_alert AND step > 600) AS test_precision,\n",
+        "  count_if(is_alert AND step > 600 AND is_fraud = 1) / count_if(is_fraud = 1 AND step > 600) AS test_recall,\n",
+        "  sum(CASE WHEN is_alert AND is_fraud = 1 AND step > 600 THEN amount END)\n",
+        "    / sum(CASE WHEN is_fraud = 1 AND step > 600 THEN amount END) AS test_fraud_amount_caught\n",
+        "FROM fraud_lakehouse.gold.scored_transactions\n"
+      ]
+    },
+    {
+      "name": "daily",
+      "displayName": "Daily volume, fraud and alerts",
+      "queryLines": [
+        "SELECT\n",
+        "  date(event_ts) AS day,\n",
+        "  count(*) AS transactions,\n",
+        "  sum(is_fraud) AS fraud_cases,\n",
+        "  count_if(is_alert) AS alerts,\n",
+        "  count_if(is_alert AND is_fraud = 1) AS fraud_caught,\n",
+        "  count_if(is_alert AND is_fraud = 1) / nullif(count_if(is_alert), 0) AS precision,\n",
+        "  count_if(is_alert AND is_fraud = 1) / nullif(sum(is_fraud), 0) AS recall\n",
+        "FROM fraud_lakehouse.gold.scored_transactions\n",
+        "GROUP BY 1\n"
+      ]
+    },
+    {
+      "name": "reasons",
+      "displayName": "Top reason of each alert",
+      "queryLines": [
+        "SELECT\n",
+        "  CASE get_json_object(top_reasons, '$[0].feature')\n",
+        "      WHEN 'hour_of_day' THEN 'Hour of day'\n",
+        "      WHEN 'amount_vs_dest_avg' THEN 'Amount vs destination average'\n",
+        "      WHEN 'log_amount' THEN 'Amount'\n",
+        "      WHEN 'is_transfer' THEN 'Transaction type'\n",
+        "      WHEN 'dest_in_count_prior' THEN 'Destination history'\n",
+        "      WHEN 'dest_is_new' THEN 'New destination'\n",
+        "      WHEN 'dest_in_amount_24h' THEN 'Destination amount in, 24h'\n",
+        "      WHEN 'dest_in_count_24h' THEN 'Destination transfers in, 24h'\n",
+        "      ELSE get_json_object(top_reasons, '$[0].feature') END AS reason,\n",
+        "  count(*) AS alerts,\n",
+        "  avg(is_fraud) AS share_fraud\n",
+        "FROM fraud_lakehouse.gold.fraud_alerts\n",
+        "GROUP BY 1\n"
+      ]
+    },
+    {
+      "name": "by_type",
+      "displayName": "Fraud and alerts by type",
+      "queryLines": [
+        "SELECT type, count(*) AS transactions, sum(is_fraud) AS fraud_cases, count_if(is_alert) AS alerts\n",
+        "FROM fraud_lakehouse.gold.scored_transactions\n",
+        "GROUP BY 1\n"
+      ]
+    },
+    {
+      "name": "dq",
+      "displayName": "Data quality rules",
+      "queryLines": [
+        "WITH t AS (SELECT count(*) AS n FROM fraud_lakehouse.silver.transactions),\n",
+        "q AS (SELECT count(*) AS n FROM fraud_lakehouse.silver.transactions_quarantine)\n",
+        "SELECT 'positive_amount (hard: quarantined)' AS rule, q.n AS failed_rows, q.n / (t.n + q.n) AS failed_share\n",
+        "FROM t, q\n",
+        "UNION ALL\n",
+        "SELECT 'orig_balance_consistent (soft)', count_if(NOT (type = 'CASH_IN' OR old_balance_orig = 0\n",
+        "    OR abs(old_balance_orig - amount - new_balance_orig) < 0.01)), count_if(NOT (type = 'CASH_IN'\n",
+        "    OR old_balance_orig = 0 OR abs(old_balance_orig - amount - new_balance_orig) < 0.01)) / count(*)\n",
+        "FROM fraud_lakehouse.silver.transactions\n",
+        "UNION ALL\n",
+        "SELECT 'dest_balance_consistent (soft)', count_if(NOT (name_dest LIKE 'M%' OR old_balance_dest = 0\n",
+        "    AND new_balance_dest = 0 OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)),\n",
+        "  count_if(NOT (name_dest LIKE 'M%' OR old_balance_dest = 0 AND new_balance_dest = 0\n",
+        "    OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)) / count(*)\n",
+        "FROM fraud_lakehouse.silver.transactions\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Fraud AI Lakehouse\n",
+                "\n",
+                "6.3M PaySim mobile-money transactions replayed hour by hour and scored inside a Lakeflow pipeline by the `@champion` LightGBM model. Precision, recall and fraud amount caught are measured on the **out-of-time test window** (Jan 26\u201331) only: precision = share of alerts that are fraud, recall = share of frauds flagged.\n"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_tx",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "transactions",
+                      "expression": "`transactions`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "transactions",
+                  "displayName": "Transactions",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Transactions"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_fraud",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "fraud_cases",
+                      "expression": "`fraud_cases`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "fraud_cases",
+                  "displayName": "Fraud cases",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud cases"
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_alerts",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "alerts",
+                      "expression": "`alerts`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "alerts",
+                  "displayName": "Model alerts",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Model alerts"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_precision",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "test_precision",
+                      "expression": "`test_precision`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "test_precision",
+                  "displayName": "Precision (test)",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Precision (test)"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_recall",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "test_recall",
+                      "expression": "`test_recall`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "test_recall",
+                  "displayName": "Recall (test)",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Recall (test)"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_amount",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "kpi",
+                  "fields": [
+                    {
+                      "name": "test_fraud_amount_caught",
+                      "expression": "`test_fraud_amount_caught`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "test_fraud_amount_caught",
+                  "displayName": "Fraud amount caught (test)",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud amount caught (test)"
+              }
+            }
+          },
+          "position": {
+            "x": 5,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "daily_fraud",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
+                    {
+                      "name": "fraud_cases",
+                      "expression": "`fraud_cases`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "day",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "fraud_cases",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Fraud cases"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud cases per day",
+                "showDescription": true,
+                "description": "about 250 frauds a day all month, while legit volume drops from ~400K to ~20K a day after Jan 17"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "daily_caught",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
+                    {
+                      "name": "fraud_cases",
+                      "expression": "`fraud_cases`"
+                    },
+                    {
+                      "name": "fraud_caught",
+                      "expression": "`fraud_caught`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "day",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "fraud_cases",
+                      "displayName": "Fraud cases"
+                    },
+                    {
+                      "fieldName": "fraud_caught",
+                      "displayName": "Flagged by the model"
+                    }
+                  ]
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud cases vs. fraud flagged by the model",
+                "showDescription": true,
+                "description": "the gap is the fraud the model misses; train Jan 1\u201321, validation Jan 21\u201325, test Jan 26\u201331"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 4,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "reasons",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "reasons",
+                  "fields": [
+                    {
+                      "name": "reason",
+                      "expression": "`reason`"
+                    },
+                    {
+                      "name": "alerts",
+                      "expression": "`alerts`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "alerts",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Alerts"
+                },
+                "y": {
+                  "fieldName": "reason",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  },
+                  "displayName": "Top reason (SHAP)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Why the model alerts: top SHAP reason"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "dq",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "dq",
+                  "fields": [
+                    {
+                      "name": "rule",
+                      "expression": "`rule`"
+                    },
+                    {
+                      "name": "failed_share",
+                      "expression": "`failed_share`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "failed_share",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Rows failing",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "rule",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  },
+                  "displayName": "Rule"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Data quality: rows failing each rule",
+                "showDescription": true,
+                "description": "soft rules only warn: PaySim balances often do not add up"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 9,
+            "width": 3,
+            "height": 5
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS"
+    }
+  ]
+}

@@ -19,10 +19,6 @@ import os
 import tempfile
 
 import lightgbm as lgb
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 import mlflow  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -31,7 +27,9 @@ from mlflow.models import infer_signature  # noqa: E402
 from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score  # noqa: E402
 
 import fraud_lakehouse  # noqa: E402
+from fraud_lakehouse.ml import plots  # noqa: E402
 from fraud_lakehouse.ml.features import (  # noqa: E402
+    BALANCE_DERIVED_FEATURES,  # noqa: E402
     INPUT_COLUMNS,
     SCORED_TYPES,
     VARIANTS,
@@ -64,42 +62,6 @@ def load_splits(spark, table: str, neg_rate: float) -> dict[str, pd.DataFrame]:
     valid = base.where(f"step > {TRAIN_END} AND step <= {VALID_END}")
     test = base.where(f"step > {VALID_END}")
     return {name: sdf.toPandas() for name, sdf in (("train", train), ("valid", valid), ("test", test))}
-
-
-def _plot_pr(y, score, path, title):
-    p, r, _ = precision_recall_curve(y, score)
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.plot(r, p, color="#FF3621")
-    ax.set_xlabel("Recall")
-    ax.set_ylabel("Precision")
-    ax.set_title(title)
-    ax.grid(alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-def _plot_cost(curve, chosen, path):
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.plot([c.threshold for c in curve], [c.total_cost / 1e6 for c in curve], color="#1B3139")
-    ax.axvline(chosen.threshold, color="#FF3621", linestyle="--", label=f"chosen {chosen.threshold:.2f}")
-    ax.set_xlabel("Decision threshold")
-    ax.set_ylabel("Expected cost on validation (M)")
-    ax.legend()
-    ax.grid(alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
-def _plot_importance(booster, path):
-    gain = pd.Series(booster.feature_importance("gain"), index=booster.feature_name()).sort_values()
-    fig, ax = plt.subplots(figsize=(6, 5))
-    (gain / gain.sum()).plot.barh(ax=ax, color="#FF3621")
-    ax.set_xlabel("Share of total gain")
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
 
 
 def train_variant(name, features, splits, neg_rate, review_cost, max_alert_rate, register_as=None):
@@ -165,13 +127,26 @@ def train_variant(name, features, splits, neg_rate, review_cost, max_alert_rate,
         mlflow.log_metrics(metrics)
 
         with tempfile.TemporaryDirectory() as tmp:
-            _plot_pr(te["is_fraud"], s_te, f"{tmp}/pr_curve_test.png", f"{name}: PR curve (test)")
-            _plot_cost(
-                cost_curve(va["is_fraud"], s_va, va["amount_d"], review_cost),
-                chosen,
-                f"{tmp}/cost_curve_valid.png",
+            p, r, _ = precision_recall_curve(te["is_fraud"], s_te)
+            plots.pr_curve(
+                r, p, f"{tmp}/pr_curve_test.png", metrics["test_pr_auc"], at_test.recall, at_test.precision
             )
-            _plot_importance(booster, f"{tmp}/feature_importance.png")
+            thresholds, costs_m = plots.as_arrays(
+                cost_curve(va["is_fraud"], s_va, va["amount_d"], review_cost)
+            )
+            plots.cost_curve(
+                thresholds,
+                costs_m,
+                chosen.threshold,
+                chosen.total_cost / 1e6,
+                f"{tmp}/cost_curve_valid.png",
+                max_alert_rate,
+            )
+            gain = dict(zip(booster.feature_name(), booster.feature_importance("gain"), strict=True))
+            highlight = set(BALANCE_DERIVED_FEATURES) & set(features)
+            plots.feature_importance(
+                gain, f"{tmp}/feature_importance.png", f"What the {name} model relies on", highlight or None
+            )
             mlflow.log_artifacts(tmp, "plots")
 
             booster_path = f"{tmp}/booster.txt"

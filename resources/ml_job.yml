@@ -4,6 +4,9 @@ resources:
       name: fraud-ai-lakehouse-train
       description: Trains the LightGBM fraud model, logs both variants to MLflow and promotes @champion if better
       max_concurrent_runs: 1
+      parameters:
+        - name: register_variant
+          default: behavior_only  # "none" retrains and logs to MLflow without registering a version
       tasks:
         - task_key: train
           environment_key: ml
@@ -17,6 +20,8 @@ resources:
               - ${resources.schemas.gold.name}
               - --ml-schema
               - ${resources.schemas.ml.name}
+              - --register-variant
+              - "{{job.parameters.register_variant}}"
       environments:
         - environment_key: ml
           spec:

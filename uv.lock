@@ -999,6 +999,7 @@ ml = [
 [package.dev-dependencies]
 dev = [
     { name = "lightgbm" },
+    { name = "matplotlib" },
     { name = "mlflow-skinny" },
     { name = "pytest" },
     { name = "ruff" },
@@ -1023,6 +1024,7 @@ provides-extras = ["data", "ml"]
 [package.metadata.requires-dev]
 dev = [
     { name = "lightgbm", specifier = ">=4.3" },
+    { name = "matplotlib", specifier = ">=3.8" },
     { name = "mlflow-skinny", specifier = ">=3.1" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.6" },
