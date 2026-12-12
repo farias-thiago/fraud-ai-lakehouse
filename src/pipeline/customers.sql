@@ -1,7 +1,8 @@
 -- Customer dimension as SCD Type 2, built from the CDC feed with AUTO CDC.
 -- Each UPSERT that changes an attribute closes the current version and opens a new one;
--- a DELETE (account closed) closes the current version. Ordering comes from sequence_num, so late or
--- out-of-order files are applied correctly.
+-- a DELETE (account closed) closes the current version. Ordering comes from event_ts (the generator puts every
+-- event of a customer in a different hour), so late or out-of-order files are applied correctly and
+-- __START_AT / __END_AT are real timestamps.
 
 CREATE OR REFRESH STREAMING TABLE ${catalog}.${silver_schema}.customer_events
 (
@@ -22,6 +23,6 @@ CREATE FLOW dim_customer_cdc AS AUTO CDC INTO ${catalog}.${silver_schema}.dim_cu
 FROM STREAM ${catalog}.${silver_schema}.customer_events
 KEYS (customer_id)
 APPLY AS DELETE WHEN operation = 'DELETE'
-SEQUENCE BY sequence_num
+SEQUENCE BY event_ts
 COLUMNS * EXCEPT (operation, event_step, sequence_num, _source_file, _ingested_at)
 STORED AS SCD TYPE 2;

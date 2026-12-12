@@ -85,6 +85,15 @@ flowchart LR
 The job is scheduled hourly but deployed **paused**: the Databricks Free Edition has a daily compute quota, so runs
 are started on demand.
 
+![Job run: replay task followed by the pipeline update](docs/screenshots/03-job-run.png)
+
+### The pipeline in Databricks
+
+Two independent flows in one Lakeflow pipeline: transactions (bronze → silver + quarantine) and customers
+(bronze → validated events → SCD2 dimension).
+
+![Lakeflow pipeline graph](docs/screenshots/01-pipeline-dag.png)
+
 ---
 
 ## Data
@@ -138,6 +147,17 @@ flowchart LR
 The soft rules exist because PaySim is known to have balance fields that do not add up. Dropping those rows would
 throw away real fraud cases, so the pipeline keeps them and reports how often it happens.
 
+<img src="docs/screenshots/02-expectations.png" alt="Expectation results for silver.transactions" width="420" align="right"/>
+
+Results of the first 24 replayed hours (574,255 transactions):
+
+- 100% of the rows passed the hard rules, so nothing was quarantined
+- `orig_balance_consistent` failed on 25.3% of the rows
+- `dest_balance_consistent` failed on 45.4% of the rows
+- Bronze, silver and the source manifest match row for row, with no duplicate `transaction_id`
+
+<br clear="right"/>
+
 ---
 
 ## Customer dimension (SCD Type 2)
@@ -154,7 +174,17 @@ sequenceDiagram
     Note over D: v2 closed at step 610
 ```
 
-Events are ordered by `sequence_num` (`step * 10 + event order`), so a late file never overwrites newer data.
+Events are ordered by `event_ts`, so a late file never overwrites newer data, and `__START_AT` / `__END_AT` are
+the real validity timestamps of each version. Two customers from the table after the first 24 hours:
+
+| customer_id | country | kyc_risk_tier | __START_AT | __END_AT |
+|---|---|---|---|---|
+| C1569228859 | FR | MEDIUM | 2025-01-01 10:00 | 2025-01-01 19:00 |
+| C1569228859 | FR | **HIGH** | 2025-01-01 19:00 | *(current)* |
+| C1064486935 | ES | MEDIUM | 2025-01-01 19:00 | 2025-01-01 21:00 |
+| C1064486935 | **US** | MEDIUM | 2025-01-01 21:00 | *(current)* |
+
+After 24 hours: 574,184 customers, 574,340 versions, 6 accounts closed (exactly the 6 DELETE events).
 
 ---
 
