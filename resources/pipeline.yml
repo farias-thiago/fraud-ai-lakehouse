@@ -1,0 +1,22 @@
+resources:
+  pipelines:
+    fraud_pipeline:
+      name: fraud-ai-lakehouse
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.silver.name}
+      serverless: true
+      channel: CURRENT
+      continuous: false
+      libraries:
+        - file:
+            path: ../src/pipeline/bronze.sql
+        - file:
+            path: ../src/pipeline/silver_transactions.py
+        - file:
+            path: ../src/pipeline/customers.sql
+      configuration:
+        catalog: ${var.catalog}
+        landing_schema: ${resources.schemas.landing.name}
+        bronze_schema: ${resources.schemas.bronze.name}
+        silver_schema: ${resources.schemas.silver.name}
+        gold_schema: ${resources.schemas.gold.name}
