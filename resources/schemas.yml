@@ -16,6 +16,10 @@ resources:
       catalog_name: ${var.catalog}
       name: gold
       comment: Facts, account features, fraud alerts and daily KPIs
+    ml:
+      catalog_name: ${var.catalog}
+      name: ml
+      comment: Registered models (fraud_model with @champion / @challenger aliases)
     ops:
       catalog_name: ${var.catalog}
       name: ops

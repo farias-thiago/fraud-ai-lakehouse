@@ -7,6 +7,11 @@ resources:
       serverless: true
       channel: CURRENT
       continuous: false
+      environment:
+        # needed to load the @champion model inside the pipeline (gold_scoring.py)
+        dependencies:
+          - mlflow>=3.1
+          - lightgbm>=4.3
       libraries:
         - file:
             path: ../src/pipeline/bronze.sql
@@ -14,9 +19,14 @@ resources:
             path: ../src/pipeline/silver_transactions.py
         - file:
             path: ../src/pipeline/customers.sql
+        - file:
+            path: ../src/pipeline/gold_features.sql
+        - file:
+            path: ../src/pipeline/gold_scoring.py
       configuration:
         catalog: ${var.catalog}
         landing_schema: ${resources.schemas.landing.name}
         bronze_schema: ${resources.schemas.bronze.name}
         silver_schema: ${resources.schemas.silver.name}
         gold_schema: ${resources.schemas.gold.name}
+        ml_schema: ${resources.schemas.ml.name}

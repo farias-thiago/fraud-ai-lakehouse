@@ -1,0 +1,29 @@
+resources:
+  jobs:
+    fraud_train:
+      name: fraud-ai-lakehouse-train
+      description: Trains the LightGBM fraud model, logs both variants to MLflow and promotes @champion if better
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: train
+          environment_key: ml
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: train
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --gold-schema
+              - ${resources.schemas.gold.name}
+              - --ml-schema
+              - ${resources.schemas.ml.name}
+      environments:
+        - environment_key: ml
+          spec:
+            environment_version: "2"
+            dependencies:
+              - ../dist/*.whl
+              - lightgbm>=4.3
+              - scikit-learn>=1.4
+              - matplotlib>=3.8
+              - mlflow>=3.1
