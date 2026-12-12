@@ -73,6 +73,102 @@ def chart(name, ds, kind, x_enc, y_enc, title, fields, pos, description=None):
     }
 
 
+def table(name, ds, columns, title, pos):
+    return {
+        "widget": {
+            "name": name,
+            "queries": query(ds, [c for c, _ in columns]),
+            "spec": {
+                "version": 2,
+                "widgetType": "table",
+                "encodings": {"columns": [{"fieldName": c, "displayName": d} for c, d in columns]},
+                "frame": {"showTitle": True, "title": title},
+            },
+        },
+        "position": dict(zip(("x", "y", "width", "height"), pos, strict=True)),
+    }
+
+
+def llm_page() -> list:
+    return [
+        text(
+            "llm_title",
+            [
+                "## LLM triage of model alerts\n",
+                "\n",
+                "`ai_query` with a JSON-schema answer (risk level, pattern, action, explanation, evidence) for every alert "
+                "of the out-of-time test window. The LLM sees what the model saw plus its SHAP reasons, never the "
+                "balances or the label. `Ungrounded` = an answer citing a field that is not in its context.\n",
+            ],
+            0,
+            0,
+            6,
+            2,
+        ),
+        counter("llm_triaged", "llm_kpi", "triaged", "Alerts triaged", INT, 0, 2),
+        counter("llm_precision", "llm_kpi", "escalation_precision", "Fraud share in HIGH+", PCT, 1, 2),
+        counter("llm_released", "llm_kpi", "released_share", "Alerts released", PCT, 2, 2),
+        counter("llm_ungrounded", "llm_kpi", "ungrounded_rate", "Ungrounded answers", PCT, 3, 2),
+        counter("llm_errors", "llm_kpi", "error_rate", "Failed calls", PCT, 4, 2),
+        counter("llm_prompt", "llm_kpi", "prompt_version", "Prompt version", {"type": "string"}, 5, 2),
+        chart(
+            "llm_actions",
+            "llm_actions",
+            "bar",
+            {
+                "fieldName": "fraud_share",
+                "scale": {"type": "quantitative"},
+                "displayName": "Share that is fraud",
+                "format": PCT,
+            },
+            {
+                "fieldName": "recommended_action",
+                "scale": {"type": "categorical", "sort": {"by": "x-reversed"}},
+                "displayName": "Recommended action",
+            },
+            "Share of fraud by recommended action",
+            ["recommended_action", "fraud_share"],
+            (0, 4, 3, 5),
+            description="the actions are calibrated: 99% fraud when it blocks, 6% when it releases",
+        ),
+        chart(
+            "llm_vs_score",
+            "llm_vs_score",
+            "bar",
+            {
+                "fieldName": "missed_fraud_m",
+                "scale": {"type": "quantitative"},
+                "displayName": "Fraud value let through (millions)",
+            },
+            {
+                "fieldName": "policy",
+                "scale": {"type": "categorical"},
+                "displayName": "Release policy",
+            },
+            "Releasing the same number of alerts: LLM vs lowest model score",
+            ["policy", "missed_fraud_m"],
+            (3, 4, 3, 5),
+            description="the LLM lets through 28 frauds; the lowest scores would let through 114",
+        ),
+        table(
+            "llm_runs",
+            "llm_runs",
+            [
+                ("started_at", "Run"),
+                ("prompt_version", "Prompt"),
+                ("rows", "Alerts"),
+                ("ungrounded", "Ungrounded"),
+                ("errors", "Errors"),
+                ("seconds", "Seconds"),
+                ("input_tokens_per_alert", "Input tokens / alert"),
+                ("output_tokens_per_alert", "Output tokens / alert"),
+            ],
+            "LLM runs (ops.llm_calls)",
+            (0, 9, 6, 4),
+        ),
+    ]
+
+
 def build() -> dict:
     day = {"fieldName": "day", "scale": {"type": "temporal"}, "displayName": "Day"}
     layout = [
@@ -163,7 +259,13 @@ def build() -> dict:
     return {
         "datasets": [dataset(k, d, sql) for k, (d, sql) in DATASETS.items()],
         "pages": [
-            {"name": "overview", "displayName": "Overview", "layout": layout, "pageType": "PAGE_TYPE_CANVAS"}
+            {"name": "overview", "displayName": "Overview", "layout": layout, "pageType": "PAGE_TYPE_CANVAS"},
+            {
+                "name": "llm",
+                "displayName": "LLM triage",
+                "layout": llm_page(),
+                "pageType": "PAGE_TYPE_CANVAS",
+            },
         ],
     }
 

@@ -81,6 +81,61 @@
         "    OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)) / count(*)\n",
         "FROM fraud_lakehouse.silver.transactions\n"
       ]
+    },
+    {
+      "name": "llm_kpi",
+      "displayName": "LLM triage headline",
+      "queryLines": [
+        "SELECT\n",
+        "  count(*) AS triaged,\n",
+        "  count_if(error IS NOT NULL) / count(*) AS error_rate,\n",
+        "  count_if(size(ungrounded_evidence) > 0) / count(*) AS ungrounded_rate,\n",
+        "  count_if(recommended_action = 'RELEASE') / count(*) AS released_share,\n",
+        "  avg(CASE WHEN risk_level IN ('HIGH', 'CRITICAL') THEN is_fraud END) AS escalation_precision,\n",
+        "  max(split(prompt_id, '@')[0]) AS prompt_version\n",
+        "FROM fraud_lakehouse.gold.alert_triage\n",
+        "WHERE prompt_id = (SELECT max_by(prompt_id, triaged_at) FROM fraud_lakehouse.gold.alert_triage) AND step > 600\n"
+      ]
+    },
+    {
+      "name": "llm_actions",
+      "displayName": "Fraud share by recommended action",
+      "queryLines": [
+        "SELECT recommended_action, count(*) AS alerts, avg(is_fraud) AS fraud_share,\n",
+        "  CASE recommended_action WHEN 'BLOCK_AND_CONTACT_CUSTOMER' THEN 1 WHEN 'HOLD_FOR_REVIEW' THEN 2\n",
+        "    WHEN 'MONITOR' THEN 3 ELSE 4 END AS ord\n",
+        "FROM fraud_lakehouse.gold.alert_triage\n",
+        "WHERE prompt_id = (SELECT max_by(prompt_id, triaged_at) FROM fraud_lakehouse.gold.alert_triage) AND step > 600\n",
+        "GROUP BY 1\n"
+      ]
+    },
+    {
+      "name": "llm_vs_score",
+      "displayName": "Releasing alerts: LLM vs lowest score",
+      "queryLines": [
+        "WITH t AS (\n",
+        "  SELECT *, row_number() OVER (ORDER BY score, amount) AS rk,\n",
+        "    count_if(recommended_action = 'RELEASE') OVER () AS k\n",
+        "  FROM fraud_lakehouse.gold.alert_triage WHERE prompt_id = (SELECT max_by(prompt_id, triaged_at) FROM fraud_lakehouse.gold.alert_triage) AND step > 600)\n",
+        "SELECT 'Released by the LLM' AS policy,\n",
+        "  sum(CASE WHEN recommended_action = 'RELEASE' THEN is_fraud * amount END) / 1e6 AS missed_fraud_m,\n",
+        "  sum(CASE WHEN recommended_action = 'RELEASE' THEN is_fraud END) AS missed_frauds\n",
+        "FROM t\n",
+        "UNION ALL\n",
+        "SELECT 'Same number, lowest scores', sum(CASE WHEN rk <= k THEN is_fraud * amount END) / 1e6,\n",
+        "  sum(CASE WHEN rk <= k THEN is_fraud END)\n",
+        "FROM t\n"
+      ]
+    },
+    {
+      "name": "llm_runs",
+      "displayName": "LLM runs",
+      "queryLines": [
+        "SELECT started_at, split(prompt_id, '@')[0] AS prompt_version, rows, ungrounded, errors,\n",
+        "  round(seconds) AS seconds, round(est_input_tokens / rows) AS input_tokens_per_alert,\n",
+        "  round(est_output_tokens / rows) AS output_tokens_per_alert\n",
+        "FROM fraud_lakehouse.ops.llm_calls\n"
+      ]
     }
   ],
   "pages": [
@@ -636,6 +691,530 @@
             "y": 9,
             "width": 3,
             "height": 5
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS"
+    },
+    {
+      "name": "llm",
+      "displayName": "LLM triage",
+      "layout": [
+        {
+          "widget": {
+            "name": "llm_title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## LLM triage of model alerts\n",
+                "\n",
+                "`ai_query` with a JSON-schema answer (risk level, pattern, action, explanation, evidence) for every alert of the out-of-time test window. The LLM sees what the model saw plus its SHAP reasons, never the balances or the label. `Ungrounded` = an answer citing a field that is not in its context.\n"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_triaged",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "triaged",
+                      "expression": "`triaged`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "triaged",
+                  "displayName": "Alerts triaged",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Alerts triaged"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_precision",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "escalation_precision",
+                      "expression": "`escalation_precision`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "escalation_precision",
+                  "displayName": "Fraud share in HIGH+",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud share in HIGH+"
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_released",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "released_share",
+                      "expression": "`released_share`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "released_share",
+                  "displayName": "Alerts released",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Alerts released"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_ungrounded",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "ungrounded_rate",
+                      "expression": "`ungrounded_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "ungrounded_rate",
+                  "displayName": "Ungrounded answers",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Ungrounded answers"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_errors",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "error_rate",
+                      "expression": "`error_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "error_rate",
+                  "displayName": "Failed calls",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed calls"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_prompt",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_kpi",
+                  "fields": [
+                    {
+                      "name": "prompt_version",
+                      "expression": "`prompt_version`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "prompt_version",
+                  "displayName": "Prompt version",
+                  "format": {
+                    "type": "string"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Prompt version"
+              }
+            }
+          },
+          "position": {
+            "x": 5,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_actions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_actions",
+                  "fields": [
+                    {
+                      "name": "recommended_action",
+                      "expression": "`recommended_action`"
+                    },
+                    {
+                      "name": "fraud_share",
+                      "expression": "`fraud_share`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "fraud_share",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Share that is fraud",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "recommended_action",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  },
+                  "displayName": "Recommended action"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Share of fraud by recommended action",
+                "showDescription": true,
+                "description": "the actions are calibrated: 99% fraud when it blocks, 6% when it releases"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_vs_score",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_vs_score",
+                  "fields": [
+                    {
+                      "name": "policy",
+                      "expression": "`policy`"
+                    },
+                    {
+                      "name": "missed_fraud_m",
+                      "expression": "`missed_fraud_m`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "missed_fraud_m",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Fraud value let through (millions)"
+                },
+                "y": {
+                  "fieldName": "policy",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Release policy"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Releasing the same number of alerts: LLM vs lowest model score",
+                "showDescription": true,
+                "description": "the LLM lets through 28 frauds; the lowest scores would let through 114"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 4,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_runs",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "prompt_version",
+                      "expression": "`prompt_version`"
+                    },
+                    {
+                      "name": "rows",
+                      "expression": "`rows`"
+                    },
+                    {
+                      "name": "ungrounded",
+                      "expression": "`ungrounded`"
+                    },
+                    {
+                      "name": "errors",
+                      "expression": "`errors`"
+                    },
+                    {
+                      "name": "seconds",
+                      "expression": "`seconds`"
+                    },
+                    {
+                      "name": "input_tokens_per_alert",
+                      "expression": "`input_tokens_per_alert`"
+                    },
+                    {
+                      "name": "output_tokens_per_alert",
+                      "expression": "`output_tokens_per_alert`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Run"
+                  },
+                  {
+                    "fieldName": "prompt_version",
+                    "displayName": "Prompt"
+                  },
+                  {
+                    "fieldName": "rows",
+                    "displayName": "Alerts"
+                  },
+                  {
+                    "fieldName": "ungrounded",
+                    "displayName": "Ungrounded"
+                  },
+                  {
+                    "fieldName": "errors",
+                    "displayName": "Errors"
+                  },
+                  {
+                    "fieldName": "seconds",
+                    "displayName": "Seconds"
+                  },
+                  {
+                    "fieldName": "input_tokens_per_alert",
+                    "displayName": "Input tokens / alert"
+                  },
+                  {
+                    "fieldName": "output_tokens_per_alert",
+                    "displayName": "Output tokens / alert"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "LLM runs (ops.llm_calls)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 6,
+            "height": 4
           }
         }
       ],

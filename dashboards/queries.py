@@ -2,6 +2,7 @@
 
 G = "fraud_lakehouse.gold"
 S = "fraud_lakehouse.silver"
+ops = "fraud_lakehouse.ops"
 TEST = "step > 600"  # out-of-time test window: model metrics are only shown here
 SCORED = "type IN ('TRANSFER', 'CASH_OUT')"
 
@@ -15,6 +16,8 @@ READABLE_REASON = """CASE get_json_object(top_reasons, '$[0].feature')
       WHEN 'dest_in_amount_24h' THEN 'Destination amount in, 24h'
       WHEN 'dest_in_count_24h' THEN 'Destination transfers in, 24h'
       ELSE get_json_object(top_reasons, '$[0].feature') END"""
+
+LATEST = f"prompt_id = (SELECT max_by(prompt_id, triaged_at) FROM {G}.alert_triage)"
 
 DATASETS = {
     "kpi": (
@@ -79,5 +82,52 @@ SELECT 'dest_balance_consistent (soft)', count_if(NOT (name_dest LIKE 'M%' OR ol
   count_if(NOT (name_dest LIKE 'M%' OR old_balance_dest = 0 AND new_balance_dest = 0
     OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)) / count(*)
 FROM {S}.transactions""",
+    ),
+    "llm_kpi": (
+        "LLM triage headline",
+        f"""
+SELECT
+  count(*) AS triaged,
+  count_if(error IS NOT NULL) / count(*) AS error_rate,
+  count_if(size(ungrounded_evidence) > 0) / count(*) AS ungrounded_rate,
+  count_if(recommended_action = 'RELEASE') / count(*) AS released_share,
+  avg(CASE WHEN risk_level IN ('HIGH', 'CRITICAL') THEN is_fraud END) AS escalation_precision,
+  max(split(prompt_id, '@')[0]) AS prompt_version
+FROM {G}.alert_triage
+WHERE {LATEST} AND {TEST}""",
+    ),
+    "llm_actions": (
+        "Fraud share by recommended action",
+        f"""
+SELECT recommended_action, count(*) AS alerts, avg(is_fraud) AS fraud_share,
+  CASE recommended_action WHEN 'BLOCK_AND_CONTACT_CUSTOMER' THEN 1 WHEN 'HOLD_FOR_REVIEW' THEN 2
+    WHEN 'MONITOR' THEN 3 ELSE 4 END AS ord
+FROM {G}.alert_triage
+WHERE {LATEST} AND {TEST}
+GROUP BY 1""",
+    ),
+    "llm_vs_score": (
+        "Releasing alerts: LLM vs lowest score",
+        f"""
+WITH t AS (
+  SELECT *, row_number() OVER (ORDER BY score, amount) AS rk,
+    count_if(recommended_action = 'RELEASE') OVER () AS k
+  FROM {G}.alert_triage WHERE {LATEST} AND {TEST})
+SELECT 'Released by the LLM' AS policy,
+  sum(CASE WHEN recommended_action = 'RELEASE' THEN is_fraud * amount END) / 1e6 AS missed_fraud_m,
+  sum(CASE WHEN recommended_action = 'RELEASE' THEN is_fraud END) AS missed_frauds
+FROM t
+UNION ALL
+SELECT 'Same number, lowest scores', sum(CASE WHEN rk <= k THEN is_fraud * amount END) / 1e6,
+  sum(CASE WHEN rk <= k THEN is_fraud END)
+FROM t""",
+    ),
+    "llm_runs": (
+        "LLM runs",
+        f"""
+SELECT started_at, split(prompt_id, '@')[0] AS prompt_version, rows, ungrounded, errors,
+  round(seconds) AS seconds, round(est_input_tokens / rows) AS input_tokens_per_alert,
+  round(est_output_tokens / rows) AS output_tokens_per_alert
+FROM {ops}.llm_calls""",
     ),
 }

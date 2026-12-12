@@ -26,9 +26,15 @@ def sql_literal(text: str) -> str:
 
 
 def context_expr() -> str:
-    """JSON the LLM receives. to_json drops null fields, so a missing value is simply absent."""
+    """JSON the LLM receives. to_json drops null fields, so a missing transaction value is simply absent; a model
+    reason with a missing value says so explicitly, because for the model the absence is the signal."""
     fields = ", ".join(f"'{c}', {c}" for c in CONTEXT_COLUMNS)
-    return f"to_json(named_struct({fields}, 'top_reasons', from_json(top_reasons, '{REASONS_DDL}')))"
+    reasons = (
+        f"transform(from_json(top_reasons, '{REASONS_DDL}'), x -> named_struct('feature', x.feature, "
+        "'value', coalesce(CAST(round(x.value, 4) AS STRING), 'missing: no history'), "
+        "'contribution', x.contribution))"
+    )
+    return f"to_json(named_struct({fields}, 'top_reasons', {reasons}))"
 
 
 def create_tables_sql(gold: str, ops: str) -> list[str]:
@@ -48,10 +54,11 @@ COMMENT 'One row per LLM batch: volume, failures, hallucination checks, latency 
 
 def triage_sql(gold: str, model: str, limit: int, run_id: str) -> str:
     pid = prompt_id()
-    reasons = f"from_json(get_json_object(context, '$.top_reasons'), '{REASONS_DDL}')"
+    reasons = "from_json(get_json_object(context, '$.top_reasons'), 'ARRAY<STRUCT<feature: STRING>>')"
+    # allowed evidence: non-null context fields plus the model's reasons (a reason may be "missing: no history")
     allowed = (
         "array_union(map_keys(from_json(context, 'MAP<STRING, STRING>')), "
-        f"transform(filter({reasons}, x -> x.value IS NOT NULL), x -> x.feature))"
+        f"transform({reasons}, x -> x.feature))"
     )
     return f"""INSERT INTO {gold}.alert_triage
 WITH candidates AS (

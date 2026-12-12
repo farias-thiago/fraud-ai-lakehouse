@@ -56,3 +56,7 @@ def test_triage_sql_embeds_the_schema_as_valid_json():
 
 def test_log_sql_skips_empty_runs():
     assert "HAVING count(*) > 0" in log_sql("c.gold", "c.ops", "m", "r", 1.0)
+
+
+def test_missing_reason_values_are_explicit_in_the_context():
+    assert "missing: no history" in context_expr()

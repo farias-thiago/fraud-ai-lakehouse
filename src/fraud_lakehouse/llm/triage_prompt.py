@@ -3,7 +3,10 @@
 import hashlib
 import json
 
-PROMPT_VERSION = "triage-v2"  # v2: null fields are never evidence; rounded numbers; 40 words
+PROMPT_VERSION = "triage-v3"
+# v2: null fields are never evidence; rounded numbers; at most 40 words
+# v3: a model reason whose value is missing is sent as "missing: no history" (the absence is the signal), so the
+#     LLM can cite it truthfully; v2 cited the absent field in 2.1% of answers
 
 INSTRUCTIONS = """You are a fraud analyst triaging alerts raised by a machine learning model on mobile-money \
 transactions (transfers and cash-outs).
@@ -14,7 +17,8 @@ their values and SHAP contributions).
 Rules:
 - Use only the evidence in the JSON. Do not invent customer details, history or amounts.
 - A null or missing value means the information does not exist (for example, a destination never seen before has
-  no average amount). Never cite a null or missing field as evidence of an anomaly.
+  no average amount). Never cite a null or missing field as evidence of an anomaly. A model reason whose value is
+  "missing: no history" means the absence of history itself raised the score: you may cite it as such.
 - `evidence` must list only field names that appear in the JSON with a non-null value.
 - `explanation`: at most 40 words, plain English, citing the decisive evidence with its value. Round numbers:
   amounts with thousands separators and no decimals, ratios to one decimal, the score to two decimals.

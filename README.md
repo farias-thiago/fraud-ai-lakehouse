@@ -79,7 +79,7 @@ flowchart LR
 flowchart LR
     J(["Job: fraud-ai-lakehouse-hourly"]) --> R["replay<br/>(Python wheel task)"]
     R --> P["pipeline update<br/>(Lakeflow task)"]
-    P --> T["triage + KPIs<br/>(planned)"]
+    P --> T["triage<br/>(LLM, ai_query)"]
 ```
 
 ```mermaid
@@ -128,7 +128,8 @@ All customer attributes are fake: emails use `example.com` and phones use the `5
 | Gold | `transaction_features` | materialized view | Point-in-time features per transaction |
 | Gold | `scored_transactions` | materialized view | Champion model score, decision and top SHAP reasons for every transaction |
 | Gold | `fraud_alerts` | materialized view | Transactions above the decision threshold (input of the LLM triage) |
-| Gold | `alert_triage`, `fraud_kpis_daily` | planned | LLM triage of alerts, daily KPIs |
+| Gold | `alert_triage` | Delta table (job task) | LLM triage per alert and prompt version, with grounding check |
+| Ops | `llm_calls` | Delta table (job task) | One row per LLM batch: rows, errors, ungrounded answers, seconds, tokens |
 
 ---
 
@@ -292,6 +293,73 @@ job's MLflow metrics exactly (2,497 alerts, 0.4529, 0.7104).
 
 ---
 
+## LLM triage of the alerts
+
+The model says *whether* to alert. An analyst also needs to know *what to do* and *why*. A job task after the
+pipeline sends each new alert to an LLM through `ai_query` and stores a structured, auditable decision.
+
+```mermaid
+flowchart LR
+    A["gold.fraud_alerts"] --> C{"already triaged with<br/>this prompt version?"}
+    C -- no --> P["context JSON<br/>(what the model saw +<br/>its SHAP reasons)"]
+    P --> L["ai_query<br/>Llama 3.3 70B<br/>JSON schema"]
+    L --> G["grounding check<br/>in SQL"]
+    G --> T["gold.alert_triage"]
+    L -.-> O["ops.llm_calls<br/>rows · errors · tokens · seconds"]
+```
+
+**Guardrails**
+
+- **Structured output**: a JSON schema with enums (`risk_level`, `fraud_pattern`, `recommended_action`) plus a
+  short `explanation` and the `evidence` fields it relied on. Calls use `failOnError => false`, so one bad answer
+  never fails the batch; errors are stored and counted
+- **Same information as the model**: the LLM gets the transaction, the destination history, the score and the top
+  SHAP reasons. It never sees balances (the simulator signature) or the label, which is stored for evaluation only
+- **Grounding check in SQL, not by the LLM**: `ungrounded_evidence` lists every cited field that is not visible in
+  the context it received
+- **Cache and cost control**: only alerts without a triage for the current prompt version are sent, newest hour
+  first, then the highest expected loss (score × amount), capped per run. A new prompt version re-triages
+- **Prompt versioning**: `prompt_id` = version + hash of instructions, schema and context fields, stored on every row
+
+**One input and two answers (real rows, prompt v3)**
+
+| Context sent | Answer |
+|---|---|
+| `TRANSFER` 327,773 at **3 a.m.** to a destination never seen before; score 0.95; reasons: hour 3, amount vs destination average *missing: no history*, 0 prior transfers in | **HIGH · UNUSUAL_HOUR · BLOCK_AND_CONTACT_CUSTOMER** — "Transfer at 3am with no destination history" *(fraud)* |
+| `CASH_OUT` 192,334 at 7 a.m. to a destination with 7 prior transfers in, amount 1.2× its average; score 0.08 | **LOW · LIKELY_LEGIT · RELEASE** — "Low score (0.08) with no unusual evidence" *(legit)* |
+
+### Does the LLM add anything over the score?
+
+Measured on all 2,497 alerts of the out-of-time test window (the prompt never saw these labels):
+
+| Decision | LLM | Model score alone, same number of alerts |
+|---|---|---|
+| **Escalate** (`HIGH`/`CRITICAL`, 343 alerts) | 341 frauds (99.4%) | 342 frauds |
+| **Release** (`RELEASE`, 468 alerts, 18.7% of the queue) | lets through **28 frauds, 17.7 M** | lets through 114 frauds, 96.6 M |
+
+- To **escalate**, the LLM ties with the score: it sees the same evidence, so it cannot rank the top better
+- To **release**, it is far better: near the threshold the score is compressed, while the LLM combines the hour,
+  the destination history and the amount. It removes almost a fifth of the analyst queue and lets through
+  4× less fraud than cutting the lowest scores
+- Its actions are calibrated: 99.4% fraud when it blocks, 93.1% when it holds, 38.1% when it monitors, 6.0% when
+  it releases
+
+### Prompt iterations
+
+| Version | Change | Ungrounded answers |
+|---|---|---:|
+| v1 | first prototype (5 alerts): cited a missing average as "unusual amount" | – |
+| v2 | null fields are never evidence; numbers rounded; at most 40 words | 51 of 2,500 (2.0%) |
+| v3 | a model reason with no value is sent as `"missing: no history"`, because for the model the absence *is* the signal | **0 of 2,520** |
+
+All 51 v2 failures cited the same field, which pointed to a data representation problem rather than a prompt
+problem. Each full run of 2,500 alerts took 2–3 minutes with no failed call, at about 660 input and 50 output
+tokens per alert.
+
+![LLM triage page of the dashboard](docs/screenshots/07-dashboard-llm.png)
+
+---
+
 ## Dashboard
 
 An AI/BI dashboard deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
@@ -318,7 +386,8 @@ resources/                schemas + volume, pipeline, job
 src/pipeline/             Lakeflow sources: bronze.sql, silver_transactions.py, customers.sql
 src/pipeline/             ... gold_features.sql, gold_scoring.py (model inside the pipeline)
 src/fraud_lakehouse/      Python package (wheel): timeline, split, customer CDC generator, replay
-src/fraud_lakehouse/ml/   features, cost metrics, MLflow pyfunc model, training job
+src/fraud_lakehouse/ml/   features, cost metrics, MLflow pyfunc model, training job, chart styles
+src/fraud_lakehouse/llm/  triage prompt (versioned), JSON schema, triage job with grounding check
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
 dashboards/               AI/BI dashboard: queries, generator, .lvdash.json
@@ -360,7 +429,8 @@ Tests: `uv run pytest`
 - [x] Bronze, silver with expectations and quarantine, SCD2 customer dimension
 - [x] Point-in-time features
 - [x] LightGBM model with MLflow, `@champion` scoring inside the pipeline, champion/challenger job
-- [ ] LLM alert triage and dispute extraction with `ai_query`, cost and cache tracking
+- [x] LLM alert triage with `ai_query`: structured output, grounding check, prompt-versioned cache, cost tracking
+- [ ] LLM extraction of free-text disputes, feeding labels back to training
 - [ ] MLflow GenAI evaluation as a CI gate
 - [ ] Governance: masks, tags, lineage
 - [x] AI/BI dashboard: fraud, model performance, data quality
