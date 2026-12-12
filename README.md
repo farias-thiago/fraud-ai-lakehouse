@@ -50,7 +50,7 @@ flowchart LR
         SV["Silver<br/>expectations + dedup"]
         Q["Quarantine"]
         D["dim_customer<br/>SCD2 · AUTO CDC"]
-        F["Account features<br/>streaming, stateful"]
+        F["Point-in-time<br/>features"]
         M["Model scoring<br/>@champion"]
         AI["LLM triage<br/>ai_query"]
         GD["Gold<br/>alerts · KPIs"]
@@ -82,6 +82,13 @@ flowchart LR
     P --> T["triage + KPIs<br/>(planned)"]
 ```
 
+```mermaid
+flowchart LR
+    TJ(["Job: fraud-ai-lakehouse-train"]) --> TR["train 3 variants<br/>MLflow"] --> REG["register in Unity Catalog"] --> CC{"cheaper than<br/>@champion?"}
+    CC -- yes --> CH["alias @champion"]
+    CC -- no --> CL["alias @challenger"]
+```
+
 The job is scheduled hourly but deployed **paused**: the Databricks Free Edition has a daily compute quota, so runs
 are started on demand.
 
@@ -89,8 +96,8 @@ are started on demand.
 
 ### The pipeline in Databricks
 
-Two independent flows in one Lakeflow pipeline: transactions (bronze → silver + quarantine) and customers
-(bronze → validated events → SCD2 dimension).
+One Lakeflow pipeline: transactions (bronze → silver + quarantine) and customers (bronze → validated events →
+SCD2 dimension) meet in the point-in-time features, which the champion model scores into the alerts table.
 
 ![Lakeflow pipeline graph](docs/screenshots/01-pipeline-dag.png)
 
@@ -118,7 +125,10 @@ All customer attributes are fake: emails use `example.com` and phones use the `5
 | Silver | `transactions_quarantine` | streaming table | Rows that failed a hard rule, with `failed_rules` |
 | Silver | `customer_events` | streaming table | Validated CDC events |
 | Silver | `dim_customer` | streaming table (SCD2) | Customer history with `__START_AT` / `__END_AT` |
-| Gold | `account_features`, `fraud_alerts`, `fraud_kpis_daily` | planned | Features, scored alerts with LLM triage, KPIs |
+| Gold | `transaction_features` | materialized view | Point-in-time features per transaction |
+| Gold | `scored_transactions` | materialized view | Champion model score, decision and top SHAP reasons for every transaction |
+| Gold | `fraud_alerts` | materialized view | Transactions above the decision threshold (input of the LLM triage) |
+| Gold | `alert_triage`, `fraud_kpis_daily` | planned | LLM triage of alerts, daily KPIs |
 
 ---
 
@@ -149,12 +159,12 @@ throw away real fraud cases, so the pipeline keeps them and reports how often it
 
 <img src="docs/screenshots/02-expectations.png" alt="Expectation results for silver.transactions" width="420" align="right"/>
 
-Results of the first 24 replayed hours (574,255 transactions):
+Results on the full dataset (6,362,620 transactions):
 
-- 100% of the rows passed the hard rules, so nothing was quarantined
-- `orig_balance_consistent` failed on 25.3% of the rows
-- `dest_balance_consistent` failed on 45.4% of the rows
-- Bronze, silver and the source manifest match row for row, with no duplicate `transaction_id`
+- Bronze matches the source manifest; silver (6,362,604) + quarantine (16) = bronze, no duplicate `transaction_id`
+- The 16 quarantined rows are all `CASH_OUT` labelled as fraud with amount 0 on an already empty account:
+  the simulator trying to cash out a drained account. They are kept, with `failed_rules = ["positive_amount"]`
+- `orig_balance_consistent` fails on 25.7% of the rows, `dest_balance_consistent` on 32.2%
 
 <br clear="right"/>
 
@@ -188,13 +198,109 @@ After 24 hours: 574,184 customers, 574,340 versions, 6 accounts closed (exactly 
 
 ---
 
+## Machine learning
+
+### A finding first: PaySim's fraud is almost a one-line rule
+
+The first model scored a PR-AUC of 1.000 on the out-of-time test, even without the balance-error features.
+A perfect score on fraud data means something is wrong, so before going further I looked for the cause:
+
+| | Fraud | Legit |
+|---|---:|---:|
+| Moves **exactly** the full origin balance (`amount == old balance`) | **97.8%** | **0.0%** |
+
+The simulator's fraud script always empties the account, and legit transactions never move the exact balance.
+It is not leakage from the future (the features were re-computed independently, see below), but every
+balance-derived feature is close to the label. A model trained on them learns the simulator, not fraud.
+
+So three variants are trained and compared, and the champion is the one that does **not** use any balance feature:
+
+| Variant | Features | Test PR-AUC | Test ROC-AUC |
+|---|---|---:|---:|
+| `full` | all 17 | 1.000 | 1.000 |
+| `no_balance_errors` | without the two balance-error features | 0.9999 | 1.000 |
+| **`behavior_only`** (champion) | transaction + destination behaviour, no balance feature | **0.664** | **0.932** |
+
+<p>
+<img src="docs/images/full-feature-importance.png" width="380" alt="Feature importance of the full variant"/>
+<img src="docs/images/champion-feature-importance.png" width="380" alt="Feature importance of the champion"/>
+</p>
+
+Left: the `full` variant is dominated by balance features. Right: the champion relies on the hour of the day
+(24.7% of frauds happen between 1 and 6 a.m., against 0.2% of legit transfers and cash-outs), the amount compared
+with what the destination usually receives, and the destination's history. `kyc_risk_tier` gets no weight, which is expected: it is random
+synthetic data, and the model correctly ignores it.
+
+### Training setup
+
+- **Out-of-time split** on the simulated hour: train 1–500, validation 501–600, test 601–743 (1,592 frauds)
+- **Point-in-time features**: every window ends one hour before the transaction; re-computing them with an
+  independent query for sampled destinations gave identical values
+- **Class imbalance**: all fraud + 10% of legit rows in training, re-weighted
+- **Only `TRANSFER` and `CASH_OUT` are scored**: the other types never contain fraud (score 0, reason `type_not_scored`)
+
+### The threshold is a business decision
+
+A missed fraud costs its amount; every alert costs a review (25 per alert here). Minimising that cost alone
+pushed the threshold to 0.0003 and flagged **81% of all transactions**, cheaper on paper and impossible for any
+analyst team. The threshold is therefore the lowest-cost point **within an alert budget of 3%** of the scored
+transactions, chosen on the validation window.
+
+<p>
+<img src="docs/images/champion-cost-curve.png" width="380" alt="Expected cost by threshold on validation"/>
+<img src="docs/images/champion-pr-curve.png" width="380" alt="Precision-recall curve on the test window"/>
+</p>
+
+Result on the test window, against the simple alternatives:
+
+| | Precision | Recall | Expected cost |
+|---|---:|---:|---:|
+| **Champion model** (threshold 0.02) | **45.3%** | **71.0%** | **173 M** |
+| Rule: amount equals the full balance | 100% | 96.9% | 488 M |
+| PaySim's own `isFlaggedFraud` | – | 0.5% | 2,616 M |
+| No model | – | 0% | 2,658 M |
+
+The full-balance rule catches more frauds by count but misses the largest ones: of the 154 frauds it never
+matches, 145 move exactly 10 M from accounts holding 19 M on average, because PaySim splits large frauds into
+10 M transfers. Missing those is expensive, so the model costs 64% less.
+
+### Champion/challenger in Unity Catalog
+
+Every training run registers a version of `fraud_lakehouse.ml.fraud_model` with its metrics and decision policy
+as tags. A new version takes the `@champion` alias only if its expected cost is lower than the current champion's
+with the same feature variant and decision policy; otherwise it becomes `@challenger`.
+
+<img src="docs/screenshots/05-model-registry.png" width="560" alt="fraud_model versions in Unity Catalog with the champion alias"/>
+
+### Scoring inside the pipeline
+
+`gold_scoring.py` loads `models:/fraud_lakehouse.ml.fraud_model@champion` with `mlflow.pyfunc.spark_udf`, reads
+the decision threshold from the champion's tags and takes the input columns from the model signature. Promoting a
+new version changes what the next pipeline update uses, with no code change. Every row gets the score, the
+decision and the three features that pushed the score up most (LightGBM TreeSHAP), which the LLM triage uses next:
+
+```json
+[{"feature": "hour_of_day", "value": 4.0, "contribution": 10.03},
+ {"feature": "log_amount", "value": 16.05, "contribution": 7.23},
+ {"feature": "is_transfer", "value": 0.0, "contribution": 2.51}]
+```
+
+Check: precision, recall and alert count re-computed in SQL from `gold.scored_transactions` match the training
+job's MLflow metrics exactly (2,497 alerts, 0.4529, 0.7104).
+
+![Lineage from features to alerts in Unity Catalog](docs/screenshots/06-lineage-gold.png)
+
+---
+
 ## Repository layout
 
 ```
 databricks.yml            bundle: artifacts, variables, dev/prod targets
 resources/                schemas + volume, pipeline, job
 src/pipeline/             Lakeflow sources: bronze.sql, silver_transactions.py, customers.sql
+src/pipeline/             ... gold_features.sql, gold_scoring.py (model inside the pipeline)
 src/fraud_lakehouse/      Python package (wheel): timeline, split, customer CDC generator, replay
+src/fraud_lakehouse/ml/   features, cost metrics, MLflow pyfunc model, training job
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
 .github/workflows/ci.yml  lint, tests, bundle validate/deploy
@@ -233,8 +339,8 @@ Tests: `uv run pytest`
 - [x] Data preparation, synthetic customer CDC, hourly replay
 - [x] Bundle with dev/prod targets, wheel artifact, CI
 - [x] Bronze, silver with expectations and quarantine, SCD2 customer dimension
-- [ ] Streaming account features
-- [ ] LightGBM model with MLflow, `@champion` scoring inside the pipeline, champion/challenger job
+- [x] Point-in-time features
+- [x] LightGBM model with MLflow, `@champion` scoring inside the pipeline, champion/challenger job
 - [ ] LLM alert triage and dispute extraction with `ai_query`, cost and cache tracking
 - [ ] MLflow GenAI evaluation as a CI gate
 - [ ] Governance: masks, tags, lineage
