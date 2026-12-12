@@ -1,0 +1,24 @@
+resources:
+  jobs:
+    fraud_triage:
+      name: fraud-ai-lakehouse-triage
+      description: Triage alerts with the LLM on demand (backfills or a new prompt version); same task as in the hourly job
+      max_concurrent_runs: 1
+      parameters:
+        - name: triage_limit
+          default: ${var.triage_limit}
+      tasks:
+        - task_key: triage
+          environment_key: default
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: triage
+            parameters: [--catalog, "${var.catalog}", --gold-schema, "${resources.schemas.gold.name}",
+                         --ops-schema, "${resources.schemas.ops.name}", --model, "${var.llm_model}",
+                         --limit, "{{job.parameters.triage_limit}}"]
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
+            dependencies:
+              - ../dist/*.whl

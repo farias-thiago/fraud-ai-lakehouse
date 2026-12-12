@@ -13,6 +13,7 @@ dependencies = [
 [project.scripts]
 replay = "fraud_lakehouse.replay:main"
 train = "fraud_lakehouse.ml.train:main"
+triage = "fraud_lakehouse.llm.triage:main"
 
 [project.optional-dependencies]
 data = ["kaggle>=1.7.4", "six"]

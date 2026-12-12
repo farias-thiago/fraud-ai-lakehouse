@@ -14,6 +14,12 @@ variables:
   catalog:
     description: Unity Catalog catalog that holds every schema of the project
     default: fraud_lakehouse
+  llm_model:
+    description: Foundation model endpoint used by ai_query
+    default: databricks-meta-llama-3-3-70b-instruct
+  triage_limit:
+    description: Max alerts sent to the LLM per run
+    default: 300
   replay_hours:
     description: How many PaySim hours (steps) the replay task moves into the landing folder per run
     default: 24
