@@ -17,7 +17,9 @@ READABLE_REASON = """CASE get_json_object(top_reasons, '$[0].feature')
       ELSE get_json_object(top_reasons, '$[0].feature') END"""
 
 DATASETS = {
-    "kpi": ("Headline numbers", f"""
+    "kpi": (
+        "Headline numbers",
+        f"""
 SELECT
   count(*) AS transactions,
   sum(is_fraud) AS fraud_cases,
@@ -26,8 +28,11 @@ SELECT
   count_if(is_alert AND {TEST} AND is_fraud = 1) / count_if(is_fraud = 1 AND {TEST}) AS test_recall,
   sum(CASE WHEN is_alert AND is_fraud = 1 AND {TEST} THEN amount END)
     / sum(CASE WHEN is_fraud = 1 AND {TEST} THEN amount END) AS test_fraud_amount_caught
-FROM {G}.scored_transactions"""),
-    "daily": ("Daily volume, fraud and alerts", f"""
+FROM {G}.scored_transactions""",
+    ),
+    "daily": (
+        "Daily volume, fraud and alerts",
+        f"""
 SELECT
   date(event_ts) AS day,
   count(*) AS transactions,
@@ -37,19 +42,28 @@ SELECT
   count_if(is_alert AND is_fraud = 1) / nullif(count_if(is_alert), 0) AS precision,
   count_if(is_alert AND is_fraud = 1) / nullif(sum(is_fraud), 0) AS recall
 FROM {G}.scored_transactions
-GROUP BY 1"""),
-    "reasons": ("Top reason of each alert", f"""
+GROUP BY 1""",
+    ),
+    "reasons": (
+        "Top reason of each alert",
+        f"""
 SELECT
   {READABLE_REASON} AS reason,
   count(*) AS alerts,
   avg(is_fraud) AS share_fraud
 FROM {G}.fraud_alerts
-GROUP BY 1"""),
-    "by_type": ("Fraud and alerts by type", f"""
+GROUP BY 1""",
+    ),
+    "by_type": (
+        "Fraud and alerts by type",
+        f"""
 SELECT type, count(*) AS transactions, sum(is_fraud) AS fraud_cases, count_if(is_alert) AS alerts
 FROM {G}.scored_transactions
-GROUP BY 1"""),
-    "dq": ("Data quality rules", f"""
+GROUP BY 1""",
+    ),
+    "dq": (
+        "Data quality rules",
+        f"""
 WITH t AS (SELECT count(*) AS n FROM {S}.transactions),
 q AS (SELECT count(*) AS n FROM {S}.transactions_quarantine)
 SELECT 'positive_amount (hard: quarantined)' AS rule, q.n AS failed_rows, q.n / (t.n + q.n) AS failed_share
@@ -64,5 +78,6 @@ SELECT 'dest_balance_consistent (soft)', count_if(NOT (name_dest LIKE 'M%' OR ol
     AND new_balance_dest = 0 OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)),
   count_if(NOT (name_dest LIKE 'M%' OR old_balance_dest = 0 AND new_balance_dest = 0
     OR abs(old_balance_dest + amount - new_balance_dest) < 0.01)) / count(*)
-FROM {S}.transactions"""),
+FROM {S}.transactions""",
+    ),
 }
