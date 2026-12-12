@@ -1,0 +1,31 @@
+bundle:
+  name: fraud-ai-lakehouse
+
+include:
+  - resources/*.yml
+
+artifacts:
+  default:
+    type: whl
+    build: uv build --wheel
+    path: .
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that holds every schema of the project
+    default: fraud_lakehouse
+  replay_hours:
+    description: How many PaySim hours (steps) the replay task moves into the landing folder per run
+    default: 24
+
+targets:
+  dev:
+    # development mode prefixes schema and job names with the deploying user, so each dev has a sandbox
+    mode: development
+    default: true
+
+  prod:
+    # clean object names (bronze, silver, gold...); this is the target the demo, screenshots and CI deploy use
+    mode: production
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

@@ -1,0 +1,41 @@
+[project]
+name = "fraud-lakehouse"
+version = "0.1.0"
+description = "Fraud detection lakehouse on Databricks (Lakeflow, Unity Catalog, Asset Bundles) built on the public PaySim dataset"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "pyarrow>=15",
+]
+
+[project.scripts]
+replay = "fraud_lakehouse.replay:main"
+
+[project.optional-dependencies]
+data = ["kaggle>=1.7.4", "six"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fraud_lakehouse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]  # the formatter owns line length; long comments and SQL strings are fine

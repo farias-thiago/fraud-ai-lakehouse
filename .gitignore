@@ -1,0 +1,16 @@
+# data is downloaded by scripts/download_paysim.py, never committed
+data/
+
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Databricks bundle state
+.databricks/
+
+.DS_Store
+.env
+kaggle.json
+dist/

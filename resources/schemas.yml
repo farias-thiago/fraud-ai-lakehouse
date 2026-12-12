@@ -1,0 +1,30 @@
+resources:
+  schemas:
+    landing:
+      catalog_name: ${var.catalog}
+      name: landing
+      comment: Raw hourly files as they arrive (volume `raw`)
+    bronze:
+      catalog_name: ${var.catalog}
+      name: bronze
+      comment: Raw records ingested with Auto Loader, plus file and ingest metadata
+    silver:
+      catalog_name: ${var.catalog}
+      name: silver
+      comment: Typed, validated and deduplicated records; quarantine for rejected rows; SCD2 customer dimension
+    gold:
+      catalog_name: ${var.catalog}
+      name: gold
+      comment: Facts, account features, fraud alerts and daily KPIs
+    ops:
+      catalog_name: ${var.catalog}
+      name: ops
+      comment: Data quality results and pipeline observability
+
+  volumes:
+    raw:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.landing.name}
+      name: raw
+      volume_type: MANAGED
+      comment: staging/ holds the full prepared dataset; incoming/ receives one hour at a time from the replay job
