@@ -81,15 +81,28 @@ answered AS (
                      responseFormat => {sql_literal(json.dumps(SCHEMA))}, failOnError => false) AS r
   FROM candidates
 ),
-parsed AS (SELECT *, from_json(r.result, '{RESULT_DDL}') AS j FROM answered)
+parsed AS (
+  -- some answers carry the string "null" instead of a JSON null; treat it (and "") as no amount
+  SELECT * EXCEPT (j0),
+    named_struct('amount_text', nullif(nullif(trim(j0.amount_text), ''), 'null')) AS n,
+    j0 AS j
+  FROM (SELECT *, from_json(r.result, '{RESULT_DDL}') AS j0 FROM answered)
+)
 SELECT
   '{run_id}', dispute_id, customer_id, received_at, current_timestamp(), '{model}', '{pid}', message,
-  j.is_dispute, j.claim_type, j.claimed_amount, j.amount_text, parse_amount(j.amount_text, lower(j.language)),
+  j.is_dispute, j.claim_type, j.claimed_amount, n.amount_text, parse_amount(n.amount_text, lower(j.language)),
   try_to_date(j.transaction_date), j.transaction_type, lower(j.language), j.urgency, j.summary_en,
-  j.amount_text IS NULL OR instr(lower(message), lower(j.amount_text)) > 0,
+  n.amount_text IS NULL OR instr(lower(message), lower(n.amount_text)) > 0,
   j.transaction_date IS NULL OR instr(message, CAST(day(try_to_date(j.transaction_date)) AS STRING)) > 0,
   length(r.result), r.errorMessage
 FROM parsed"""
+
+
+def normalize_existing_sql(gold: str) -> str:
+    """Apply the "null" string fix to rows extracted before it existed (no new LLM call)."""
+    return f"""UPDATE {gold}.dispute_extraction
+SET amount_text = NULL, amount_grounded = true
+WHERE lower(trim(amount_text)) IN ('null', '')"""
 
 
 def matches_view_sql(gold: str, silver: str) -> str:
@@ -176,6 +189,7 @@ def main() -> None:
     start = time.time()
     spark.sql(extract_sql(bronze, gold, args.model, args.limit, run_id))
     seconds = time.time() - start
+    spark.sql(normalize_existing_sql(gold))
     spark.sql(log_sql(gold, ops, args.model, run_id, seconds))
     spark.sql(matches_view_sql(gold, silver))
     spark.sql(feedback_view_sql(gold))

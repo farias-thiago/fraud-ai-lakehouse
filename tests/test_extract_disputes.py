@@ -51,8 +51,9 @@ def test_feedback_keeps_only_fraud_claims_and_flags_model_misses():
 
 def test_amount_comes_from_the_parser_and_is_checked_verbatim():
     sql = extract_sql("c.bronze", "c.gold", "m", 1, "r")
-    assert "parse_amount(j.amount_text, lower(j.language))" in sql
-    assert "instr(lower(message), lower(j.amount_text)) > 0" in sql
+    assert "parse_amount(n.amount_text, lower(j.language))" in sql
+    assert "instr(lower(message), lower(n.amount_text)) > 0" in sql
+    assert "nullif(nullif(trim(j0.amount_text), ''), 'null')" in sql
 
 
 def test_insert_lists_its_columns_in_table_order():
