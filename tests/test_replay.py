@@ -44,3 +44,14 @@ def test_no_temp_files_left_behind(tmp_path):
 def test_hours_must_be_positive(tmp_path):
     with pytest.raises(ValueError):
         replay(tmp_path, 0)
+
+
+def test_a_feed_added_later_is_backfilled_for_arrived_hours(tmp_path):
+    _stage(tmp_path, [1, 2, 3], [1])
+    replay(tmp_path, 2)
+    d = tmp_path / "staging" / "disputes"
+    d.mkdir(parents=True)
+    for s in (1, 3):
+        (d / f"disputes_step_{s:04d}.json").write_text("{}\n")
+    assert replay(tmp_path, 1) == [3]
+    assert _incoming(tmp_path, "disputes") == ["disputes_step_0001.json", "disputes_step_0003.json"]

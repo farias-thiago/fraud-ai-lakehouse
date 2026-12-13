@@ -13,6 +13,8 @@ resources:
           default: ${var.replay_hours}
         - name: triage_limit
           default: ${var.triage_limit}
+        - name: dispute_limit
+          default: 500
       tasks:
         - task_key: replay
           environment_key: default
@@ -39,6 +41,17 @@ resources:
             parameters: [--catalog, "${var.catalog}", --gold-schema, "${resources.schemas.gold.name}",
                          --ops-schema, "${resources.schemas.ops.name}", --model, "${var.llm_model}",
                          --limit, "{{job.parameters.triage_limit}}"]
+        - task_key: disputes
+          depends_on:
+            - task_key: pipeline
+          environment_key: default
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: extract_disputes
+            parameters: [--catalog, "${var.catalog}", --bronze-schema, "${resources.schemas.bronze.name}",
+                         --silver-schema, "${resources.schemas.silver.name}", --gold-schema,
+                         "${resources.schemas.gold.name}", --ops-schema, "${resources.schemas.ops.name}",
+                         --model, "${var.llm_model}", --limit, "{{job.parameters.dispute_limit}}"]
       environments:
         - environment_key: default
           spec:

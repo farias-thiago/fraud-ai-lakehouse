@@ -23,6 +23,8 @@ resources:
             path: ../src/pipeline/gold_features.sql
         - file:
             path: ../src/pipeline/gold_scoring.py
+        - file:
+            path: ../src/pipeline/disputes.sql
       configuration:
         catalog: ${var.catalog}
         landing_schema: ${resources.schemas.landing.name}
@@ -30,3 +32,4 @@ resources:
         silver_schema: ${resources.schemas.silver.name}
         gold_schema: ${resources.schemas.gold.name}
         ml_schema: ${resources.schemas.ml.name}
+        ops_schema: ${resources.schemas.ops.name}
