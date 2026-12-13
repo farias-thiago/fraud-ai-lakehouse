@@ -109,7 +109,8 @@ def test_rounded_numbers_are_consistent():
     # 1,638,000 is written to the thousand, so it is a valid rounding of 1,637,875.33
     assert consistent_claims(CTX2, "Score 0.02, amount about 1,638,000 at 13:00")[0]
     assert consistent_claims(CTX2, "Score 0.02, amount 1,637,875 at 13h, 8.5x the average")[0]
-    assert consistent_claims(CTX2, "Amount 1.6 million, 9x the destination average")[0] is False  # 9 vs 8.5
+    assert consistent_claims(CTX2, "Amount 1.6 million, 9x the destination average")[0]  # 8.502 rounds to 9
+    assert consistent_claims(CTX2, "Amount 1.6 million, 7x the destination average")[0] is False
 
 
 def test_a_wrong_digit_is_caught():
@@ -129,3 +130,22 @@ def test_gate_is_not_decided_by_float_rounding():
     rules = [r for r in GATE if r.metric == "fraud_released_share"]
     assert gate({"fraud_released_share": 0.04}, base, rules) == []  # exactly at the tolerance passes
     assert gate({"fraud_released_share": 0.05}, base, rules) != []  # two more released frauds fail
+
+
+# Regression tests: real prompt-v4 explanations that a first version of the check rejected by mistake.
+def test_x_times_usual_amount_is_not_a_claim_of_normality():
+    ctx = json.dumps({"amount": 2479767.72, "amount_vs_dest_avg": 11.9, "hour_of_day": 1, "score": 0.9})
+    assert consistent_claims(ctx, "Cash-out at 1am, about 12x usual amount")[0]
+
+
+def test_amounts_written_in_millions_or_thousands():
+    ctx = json.dumps({"amount": 1290224.84, "hour_of_day": 5, "score": 0.7})
+    assert consistent_claims(ctx, "Cash-out at 5am, about 1.29 million")[0]
+    assert consistent_claims(ctx, "Cash-out at 5am, about 1,290k")[0]
+    assert not consistent_claims(ctx, "Cash-out at 5am, about 1.35 million")[0]
+
+
+def test_ratios_written_with_an_x():
+    ctx = json.dumps({"amount": 147612.21, "amount_vs_dest_avg": 4.83, "hour_of_day": 7, "score": 0.2})
+    assert consistent_claims(ctx, "Cash-out at 7am, 4.8x usual amount")[0]
+    assert not consistent_claims(ctx, "Cash-out at 7am, 6.8x usual amount")[0]

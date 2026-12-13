@@ -40,8 +40,10 @@ def concise(answer: dict) -> bool:
     return len((answer.get("explanation") or "").split()) <= MAX_WORDS
 
 
-NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
-CALM = re.compile(r"\b(nothing unusual|no unusual|not unusual|normal amount|usual amount)\b", re.I)
+NUMBER = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)(?:\s*(million|thousand|k|m)\b)?", re.I)
+SCALE = {"million": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
+# "usual amount" alone is not a claim of normality: "12x usual amount" says the opposite
+CALM = re.compile(r"\b(nothing unusual|no unusual|not unusual|normal amount)\b", re.I)
 LOW_AMOUNT = re.compile(r"\blow amount\b", re.I)
 
 
@@ -72,10 +74,11 @@ def consistent_claims(context_json: str, explanation: str) -> tuple[bool, str]:
     text = explanation or ""
     values = _context_numbers(ctx)
     for match in NUMBER.finditer(text):
-        n = float(match.group().replace(",", ""))
-        tol = _tolerance(match.group()) + 1e-9
+        scale = SCALE.get((match.group(2) or "").lower(), 1.0)
+        n = float(match.group(1).replace(",", "")) * scale
+        tol = _tolerance(match.group(1)) * scale + 1e-9
         if not any(math.isclose(n, v, abs_tol=tol) for v in values):
-            return False, f"{match.group()} does not match any value in the alert"
+            return False, f"{match.group(1)} does not match any value in the alert"
     ratio = ctx.get("amount_vs_dest_avg")
     if isinstance(ratio, (int, float)) and ratio >= 2:
         if CALM.search(text):
