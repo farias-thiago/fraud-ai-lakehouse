@@ -52,6 +52,17 @@ resources:
                          --silver-schema, "${resources.schemas.silver.name}", --gold-schema,
                          "${resources.schemas.gold.name}", --ops-schema, "${resources.schemas.ops.name}",
                          --model, "${var.llm_model}", --limit, "{{job.parameters.dispute_limit}}"]
+        - task_key: governance
+          depends_on:
+            - task_key: triage
+            - task_key: disputes
+          environment_key: default
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: governance
+            parameters: [--catalog, "${var.catalog}", --bronze-schema, "${resources.schemas.bronze.name}",
+                         --silver-schema, "${resources.schemas.silver.name}", --gold-schema,
+                         "${resources.schemas.gold.name}", --ops-schema, "${resources.schemas.ops.name}"]
       environments:
         - environment_key: default
           spec:

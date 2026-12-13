@@ -52,19 +52,26 @@ COMMENT 'One row per LLM batch: volume, failures, hallucination checks, latency 
     ]
 
 
-def triage_sql(gold: str, model: str, limit: int, run_id: str) -> str:
-    pid = prompt_id()
+def allowed_evidence_expr() -> str:
+    """SQL array of the fields an answer may cite: non-null context fields plus the model's reasons."""
     reasons = "from_json(get_json_object(context, '$.top_reasons'), 'ARRAY<STRUCT<feature: STRING>>')"
-    # allowed evidence: non-null context fields plus the model's reasons (a reason may be "missing: no history")
-    allowed = (
-        "array_union(map_keys(from_json(context, 'MAP<STRING, STRING>')), "
-        f"transform({reasons}, x -> x.feature))"
-    )
-    return f"""INSERT INTO {gold}.alert_triage
+    return f"array_union(map_keys(from_json(context, 'MAP<STRING, STRING>')), transform({reasons}, x -> x.feature))"
+
+
+def triage_sql(
+    gold: str, model: str, limit: int, run_id: str, source: str | None = None, target: str | None = None
+) -> str:
+    """Triage alerts of `source` (default gold.fraud_alerts) into `target` (default gold.alert_triage).
+    The evaluation job reuses it with its frozen sample and its own output table: same prompt, same path."""
+    pid = prompt_id()
+    source = source or f"{gold}.fraud_alerts"
+    target = target or f"{gold}.alert_triage"
+    allowed = allowed_evidence_expr()
+    return f"""INSERT INTO {target}
 WITH candidates AS (
   SELECT a.transaction_id, a.step, a.score, a.amount, a.is_fraud, {context_expr()} AS context
-  FROM {gold}.fraud_alerts a
-  LEFT ANTI JOIN {gold}.alert_triage t
+  FROM {source} a
+  LEFT ANTI JOIN {target} t
     ON t.transaction_id = a.transaction_id AND t.prompt_id = '{pid}'
   ORDER BY a.step DESC, a.score * a.amount DESC
   LIMIT {int(limit)}

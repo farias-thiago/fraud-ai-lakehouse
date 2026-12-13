@@ -1,0 +1,27 @@
+resources:
+  jobs:
+    fraud_genai_eval:
+      name: fraud-ai-lakehouse-genai-eval
+      description: Scores the triage prompt with MLflow GenAI (deterministic scorers + LLM judge) and fails on a regression against the baseline
+      max_concurrent_runs: 1
+      parameters:
+        - name: prompt_id
+          default: current  # or a stored prompt_id, e.g. triage-v2@..., to re-score an old version
+        - name: gate
+          default: "true"
+      tasks:
+        - task_key: evaluate
+          environment_key: eval
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: evaluate_triage
+            parameters: [--catalog, "${var.catalog}", --gold-schema, "${resources.schemas.gold.name}",
+                         --ops-schema, "${resources.schemas.ops.name}", --model, "${var.llm_model}",
+                         --prompt-id, "{{job.parameters.prompt_id}}", --gate, "{{job.parameters.gate}}"]
+      environments:
+        - environment_key: eval
+          spec:
+            environment_version: "2"
+            dependencies:
+              - ../dist/*.whl
+              - mlflow[databricks]>=3.1

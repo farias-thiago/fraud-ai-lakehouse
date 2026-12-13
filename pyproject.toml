@@ -15,6 +15,8 @@ replay = "fraud_lakehouse.replay:main"
 train = "fraud_lakehouse.ml.train:main"
 triage = "fraud_lakehouse.llm.triage:main"
 extract_disputes = "fraud_lakehouse.llm.extract_disputes:main"
+evaluate_triage = "fraud_lakehouse.llm.evaluate_triage:main"
+governance = "fraud_lakehouse.governance:main"
 
 [project.optional-dependencies]
 data = ["kaggle>=1.7.4", "six"]

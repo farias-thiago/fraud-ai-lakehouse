@@ -1,0 +1,12 @@
+{
+  "prompt_id": "bootstrap",
+  "note": "Placeholder until the first evaluation of the production prompt; replaced through a pull request.",
+  "metrics": {
+    "schema_ok": 1.0,
+    "grounded": 0.0,
+    "faithful_explanation": 0.0,
+    "concise": 0.0,
+    "block_precision": 0.0,
+    "fraud_released_share": 1.0
+  }
+}

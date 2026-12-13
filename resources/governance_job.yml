@@ -1,0 +1,20 @@
+resources:
+  jobs:
+    fraud_governance:
+      name: fraud-ai-lakehouse-governance
+      description: Applies PII tags and column masks (also the last task of the hourly job)
+      tasks:
+        - task_key: governance
+          environment_key: default
+          python_wheel_task:
+            package_name: fraud_lakehouse
+            entry_point: governance
+            parameters: [--catalog, "${var.catalog}", --bronze-schema, "${resources.schemas.bronze.name}",
+                         --silver-schema, "${resources.schemas.silver.name}", --gold-schema,
+                         "${resources.schemas.gold.name}", --ops-schema, "${resources.schemas.ops.name}"]
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
+            dependencies:
+              - ../dist/*.whl
