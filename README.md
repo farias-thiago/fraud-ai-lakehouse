@@ -25,8 +25,8 @@ triaged by an LLM that returns structured, auditable decisions.
 | **CDC / SCD Type 2** | Customer dimension built from a CDC feed with `AUTO CDC`, including deletes and out-of-order events |
 | **Machine learning in the pipeline** | LightGBM model tracked in MLflow, registered in Unity Catalog as `@champion`, scored by the pipeline |
 | **GenAI in the pipeline** | `ai_query` with JSON-schema output to triage alerts and to extract fields from multilingual free-text disputes, with grounding checks and prompt versioning |
-| **Evaluation** | MLflow GenAI evaluation (LLM-as-judge) used as a CI gate for prompt changes |
-| **Governance** | PII column masks, tags, comments and lineage in Unity Catalog |
+| **Evaluation** | MLflow GenAI evaluation of prompt versions on a frozen sample; deterministic scorers gate, a calibrated LLM judge advises |
+| **Governance** | PII classification tags and column masks in Unity Catalog, applied as code on every run |
 | **Engineering** | Databricks Asset Bundles (dev/prod), Python wheel artifact, GitHub Actions CI, unit tests |
 
 ---
@@ -355,6 +355,7 @@ Measured on all 2,497 alerts of the out-of-time test window (the prompt never sa
 | v1 | first prototype (5 alerts): cited a missing average as "unusual amount" | – |
 | v2 | null fields are never evidence; numbers rounded; at most 40 words | 51 of 2,500 (2.0%) |
 | v3 | a model reason with no value is sent as `"missing: no history"`, because for the model the absence *is* the signal | **0 of 2,520** |
+| v4 | amounts rounded to 2–3 significant digits; an amount 2x+ the destination average is never "nothing unusual" (found by the evaluation gate, below) | 0 |
 
 All 51 v2 failures cited the same field, which pointed to a data representation problem rather than a prompt
 problem. Each full run of 2,500 alerts took 2–3 minutes with no failed call, at about 660 input and 50 output
@@ -420,6 +421,89 @@ to the right tool. A full run over 8,543 messages takes about 4–6 minutes with
   believe friendly fraud
 
 ![Disputes page of the dashboard](docs/screenshots/08-dashboard-disputes.png)
+
+---
+
+## Evaluating the LLM: a regression gate for prompts
+
+Every prompt change is scored on the same frozen sample before it reaches production, and the job fails if a
+metric gets worse than the versioned baseline (`src/fraud_lakehouse/llm/evals/triage_baseline.json`, changed only
+through a pull request).
+
+```mermaid
+flowchart LR
+    P["prompt change<br/>(code)"] --> G["answers for the frozen<br/>200-alert sample<br/>(same SQL path as production)"]
+    G --> S["MLflow GenAI evaluate<br/>deterministic scorers +<br/>advisory LLM judge"]
+    S --> C{"worse than<br/>baseline?"}
+    C -- yes --> F["job fails:<br/>prompt blocked"]
+    C -- no --> OK["promote: new baseline,<br/>production triage"]
+```
+
+- **Frozen sample**: 200 alerts of the out-of-time window, 100 fraud and 100 legit, drawn once with a fixed seed
+- **A candidate never touches production**: its answers go to `ops.triage_eval_outputs`
+- **Gating scorers (deterministic)**: valid schema, grounded evidence, at most 40 words, `consistent_claims` (every
+  number matches the alert at the precision it is written; an amount 2x or more the destination average is never
+  called normal), block precision and the share of frauds released (tolerance: one fraud in 100)
+- **LLM judge (advisory)**: faithfulness guidelines judged by a different model family (Qwen3 80B judging Llama
+  3.3 70B), logged to MLflow with its rationale for every alert
+
+| Prompt | consistent_claims | Frauds released | LLM judge | Gate |
+|---|---:|---:|---:|---|
+| v2 | 94.0% | 5.0% | 88.5% | **blocked**: 2 more frauds released than the baseline |
+| v3 (previous baseline) | 94.5% | 3.0% | 81.5% | baseline |
+| **v4 (production)** | **100%** | **2.0%** | 90.5% | passed, promoted |
+
+v4 was written from what the gate found in v3: four large amounts copied with a wrong last digit, and seven
+explanations saying "no unusual evidence" while the amount was 2.9x to 50x what the destination usually receives.
+
+### Lessons from building the gate
+
+- **An uncalibrated LLM judge measures the judge.** The first judge (MLflow `Guidelines`) rejected 37 of 200 v3
+  explanations; a manual review found 3 real problems. It punished rounding (0.0214 written as 0.02) and words
+  that matched the data ("low score"). A rewritten judge then called a 0.03 score "not low" because it is above
+  the 0.02 alert threshold. The problems that mattered were all rule-checkable, so a deterministic scorer gates
+  and the judge stays advisory until its agreement with that scorer is consistently above 90% (83% on v3, 90.5% on v4)
+- **The checker needs tests too.** v4 first scored *worse* than v3; all 14 rejections were bugs in the checker
+  ("usual amount" matched inside "12x usual amount", amounts in millions, "4.8x" read as 4). Each became a
+  regression test
+- **Measure coverage.** On Free Edition the real-time endpoints allow about one call per second and 117 of 200
+  judge calls failed silently in one run. The judge now runs as `ai_query` batch inference with cached verdicts, and
+  the gate fails as *inconclusive* if fewer than 95% of the answers were judged
+- **Exact thresholds need explicit margins.** v2 was first blocked by a float rounding error (0.05 − 0.03 >
+  0.02); the comparison now uses an explicit margin and the tolerance is expressed in frauds
+
+---
+
+## PII governance
+
+Every column was classified and the classification lives in Unity Catalog as a column tag; the sensitive ones are
+masked. `src/fraud_lakehouse/governance.py` applies it at the end of every hourly run, so a table the pipeline
+creates or rebuilds is never left unmasked.
+
+| Class (`pii` tag) | Columns | Where | Control |
+|---|---|---|---|
+| `direct` | `full_name`, `email`, `phone` | customer events (bronze, silver), `dim_customer` | **masked**: initials, `a***@domain`, last 4 digits |
+| `free_text` | `message`, `summary_en` | `disputes_raw`, `dispute_extraction` | **masked**: `[redacted: N chars]` |
+| `pseudonymous_id` | `customer_id`, `name_orig`, `name_dest` | transactions, features, scores, alerts, disputes | tagged; kept as join keys |
+| `quasi_identifier` | `country` | customer tables | tagged |
+
+What a user outside `pii_readers` sees (real query, removed from the group for the test):
+
+| customer_id | full_name | email | phone | country | kyc_risk_tier |
+|---|---|---|---|---|---|
+| C1569228859 | C. O. | c***@example.com | \*\*\*-\*\*\*-0534 | FR | HIGH |
+| C1064486935 | D. P. | d***@example.com | \*\*\*-\*\*\*-0204 | US | MEDIUM |
+
+and a dispute message reads `[redacted: 112 chars]`, while claim type, extracted amount and ids stay usable.
+12 masks and 33 classification tags are registered in Unity Catalog.
+
+- **The pipeline identity is a member of `pii_readers`**: Lakeflow reads these columns (the SCD2 merge compares
+  them), and masked values would create false changes
+- **What reaches an LLM**: the triage context carries no identifier (a test enforces it against the classification);
+  dispute messages are sent to a Databricks-hosted model inside the workspace
+- **Free Edition limits**: only workspace-local groups exist, so masks use `is_member()` and Unity Catalog grants
+  per group are not available (it only accepts account groups). On a full account the same code would use
+  `is_account_group_member()` and grant bronze to engineers only
 
 ---
 
@@ -496,8 +580,8 @@ Tests: `uv run pytest`
 - [x] LLM alert triage with `ai_query`: structured output, grounding check, prompt-versioned cache, cost tracking
 - [x] LLM extraction of free-text disputes (4 languages), matching to transactions, feedback labels
 - [ ] Use investigated feedback labels in retraining
-- [ ] MLflow GenAI evaluation as a CI gate
-- [ ] Governance: masks, tags, lineage
+- [x] MLflow GenAI evaluation with a regression gate on prompt changes
+- [x] PII governance: classification tags and column masks in Unity Catalog
 - [x] AI/BI dashboard: fraud, model performance, data quality
 - [ ] Monitoring: drift and LLM cost panels
 - [ ] Investigator agent (tool calling + vector search) and Genie space
