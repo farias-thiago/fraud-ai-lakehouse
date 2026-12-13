@@ -1,8 +1,9 @@
 """LLM extraction of customer disputes, matching to transactions and feedback labels (job task).
 
 1. Extraction (LLM): every dispute without an extraction for the current prompt version is sent to ai_query, newest
-   first, capped per run. Two cheap checks in SQL flag invented values: the leading digits of the extracted amount
-   and the day of the extracted date must appear in the message.
+   first, capped per run. The LLM copies the amount verbatim (`amount_text`) and a tested Python parser turns it
+   into `amount_value` (the LLM's own number, `claimed_amount`, is kept for comparison). Two cheap checks in SQL
+   flag invented values: `amount_text` must appear in the message, and so must the day of the extracted date.
 2. Matching (SQL, no LLM): candidate transactions of the same customer in the 7 days before the message; the best
    one by amount, date and type agreement. match_status tells how much agreed.
 3. Feedback (SQL): disputes that claim fraud and matched a transaction become feedback labels, flagged when the
@@ -14,10 +15,35 @@ import json
 import time
 import uuid
 
+from fraud_lakehouse.llm.amounts import parse_amount
 from fraud_lakehouse.llm.dispute_prompt import INSTRUCTIONS, RESULT_DDL, SCHEMA, prompt_id
 from fraud_lakehouse.llm.triage import DEFAULT_MODEL, sql_literal
 
 FRAUD_CLAIMS = "('UNAUTHORIZED_TRANSACTION', 'ACCOUNT_TAKEOVER')"
+COLUMNS = [
+    "run_id",
+    "dispute_id",
+    "customer_id",
+    "received_at",
+    "extracted_at",
+    "llm_model",
+    "prompt_id",
+    "message",
+    "is_dispute",
+    "claim_type",
+    "claimed_amount",
+    "amount_text",
+    "amount_value",
+    "transaction_date",
+    "transaction_type",
+    "language",
+    "urgency",
+    "summary_en",
+    "amount_grounded",
+    "date_grounded",
+    "response_chars",
+    "error",
+]
 
 
 def create_table_sql(gold: str) -> str:
@@ -26,15 +52,22 @@ def create_table_sql(gold: str) -> str:
   llm_model STRING, prompt_id STRING, message STRING,
   is_dispute BOOLEAN, claim_type STRING, claimed_amount DOUBLE, transaction_date DATE, transaction_type STRING,
   language STRING, urgency STRING, summary_en STRING,
-  amount_grounded BOOLEAN, date_grounded BOOLEAN, response_chars INT, error STRING)
+  amount_grounded BOOLEAN, date_grounded BOOLEAN, response_chars INT, error STRING,
+  amount_text STRING, amount_value DOUBLE)
 COMMENT 'LLM extraction of free-text customer disputes (ai_query, structured output) with grounding checks'"""
+
+
+def migrate_sql(gold: str, existing: set[str]) -> list[str]:
+    """Columns added after the first version of the table (prompt v3)."""
+    new = [
+        f"{c} {t}" for c, t in (("amount_text", "STRING"), ("amount_value", "DOUBLE")) if c not in existing
+    ]
+    return [f"ALTER TABLE {gold}.dispute_extraction ADD COLUMNS ({', '.join(new)})"] if new else []
 
 
 def extract_sql(bronze: str, gold: str, model: str, limit: int, run_id: str) -> str:
     pid = prompt_id()
-    digits = "regexp_replace(message, '[^0-9]', '')"
-    lead = "left(regexp_replace(CAST(CAST(j.claimed_amount AS DECIMAL(20,2)) AS STRING), '[^0-9]', ''), 2)"
-    return f"""INSERT INTO {gold}.dispute_extraction
+    return f"""INSERT INTO {gold}.dispute_extraction ({", ".join(COLUMNS)})
 WITH candidates AS (
   SELECT d.dispute_id, d.customer_id, d.received_at, d.message,
     to_json(named_struct('received_at', d.received_at, 'message', d.message)) AS context
@@ -51,9 +84,9 @@ answered AS (
 parsed AS (SELECT *, from_json(r.result, '{RESULT_DDL}') AS j FROM answered)
 SELECT
   '{run_id}', dispute_id, customer_id, received_at, current_timestamp(), '{model}', '{pid}', message,
-  j.is_dispute, j.claim_type, j.claimed_amount, try_to_date(j.transaction_date), j.transaction_type,
-  lower(j.language), j.urgency, j.summary_en,
-  j.claimed_amount IS NULL OR instr({digits}, {lead}) > 0,
+  j.is_dispute, j.claim_type, j.claimed_amount, j.amount_text, parse_amount(j.amount_text, lower(j.language)),
+  try_to_date(j.transaction_date), j.transaction_type, lower(j.language), j.urgency, j.summary_en,
+  j.amount_text IS NULL OR instr(lower(message), lower(j.amount_text)) > 0,
   j.transaction_date IS NULL OR instr(message, CAST(day(try_to_date(j.transaction_date)) AS STRING)) > 0,
   length(r.result), r.errorMessage
 FROM parsed"""
@@ -69,7 +102,7 @@ WITH e AS (
 ),
 c AS (
   SELECT e.dispute_id, t.transaction_id, t.type, t.amount, t.event_ts,
-    e.claimed_amount IS NOT NULL AND abs(t.amount - e.claimed_amount) <= greatest(0.06 * t.amount, 1) AS amount_match,
+    e.amount_value IS NOT NULL AND abs(t.amount - e.amount_value) <= greatest(0.06 * t.amount, 1) AS amount_match,
     e.transaction_date IS NOT NULL AND to_date(t.event_ts) = e.transaction_date AS date_match,
     e.transaction_type = t.type AS type_match
   FROM e JOIN {silver}.transactions t
@@ -80,7 +113,7 @@ best AS (
   QUALIFY row_number() OVER (PARTITION BY dispute_id
     ORDER BY CAST(amount_match AS INT) + CAST(date_match AS INT) + CAST(type_match AS INT) DESC, event_ts DESC) = 1
 )
-SELECT e.dispute_id, e.customer_id, e.received_at, e.claim_type, e.claimed_amount, e.transaction_date,
+SELECT e.dispute_id, e.customer_id, e.received_at, e.claim_type, e.amount_value, e.transaction_date,
   b.transaction_id, b.amount AS transaction_amount, b.event_ts AS transaction_ts,
   CASE WHEN b.transaction_id IS NULL THEN 'NO_MATCH'
        WHEN b.amount_match AND b.date_match THEN 'EXACT'
@@ -134,6 +167,10 @@ def main() -> None:
     )
     spark.sql(create_tables_sql(gold, ops)[1])  # ops.llm_calls
     spark.sql(create_table_sql(gold))
+    existing = {f.name for f in spark.table(f"{gold}.dispute_extraction").schema.fields}
+    for stmt in migrate_sql(gold, existing):
+        spark.sql(stmt)
+    spark.udf.register("parse_amount", parse_amount, "double")
 
     run_id = uuid.uuid4().hex[:12]
     start = time.time()

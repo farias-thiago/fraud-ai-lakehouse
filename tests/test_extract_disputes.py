@@ -47,3 +47,25 @@ def test_feedback_keeps_only_fraud_claims_and_flags_model_misses():
     sql = feedback_view_sql("c.gold")
     assert "UNAUTHORIZED_TRANSACTION" in sql and "ACCOUNT_TAKEOVER" in sql
     assert "NOT s.is_alert AS model_missed" in sql
+
+
+def test_amount_comes_from_the_parser_and_is_checked_verbatim():
+    sql = extract_sql("c.bronze", "c.gold", "m", 1, "r")
+    assert "parse_amount(j.amount_text, lower(j.language))" in sql
+    assert "instr(lower(message), lower(j.amount_text)) > 0" in sql
+
+
+def test_insert_lists_its_columns_in_table_order():
+    from fraud_lakehouse.llm.extract_disputes import COLUMNS
+
+    sql = extract_sql("c.bronze", "c.gold", "m", 1, "r")
+    assert f"({', '.join(COLUMNS)})" in sql
+
+
+def test_migration_adds_only_missing_columns():
+    from fraud_lakehouse.llm.extract_disputes import migrate_sql
+
+    assert migrate_sql("c.gold", {"amount_text", "amount_value"}) == []
+    assert migrate_sql("c.gold", {"amount_text"}) == [
+        "ALTER TABLE c.gold.dispute_extraction ADD COLUMNS (amount_value DOUBLE)"
+    ]

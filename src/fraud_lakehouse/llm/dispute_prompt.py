@@ -3,8 +3,9 @@
 import hashlib
 import json
 
-PROMPT_VERSION = "dispute-v2"
+PROMPT_VERSION = "dispute-v3"
 # v2: v1 filled a missing date with the received date (28 of 500) and once computed "half" of an amount
+# v3: the LLM also copies the amount verbatim (`amount_text`); code converts it (v2 misread 4.3% of amounts)
 
 INSTRUCTIONS = """You read customer messages sent to a mobile-money app and extract structured fields.
 You receive JSON with `received_at` (UTC timestamp) and `message` (free text, any language).
@@ -17,6 +18,9 @@ Rules:
 - `claimed_amount`: the transaction amount exactly as written in the message, as a plain number (9.839,64 -> 9839.64,
   "about 9.8k" -> 9800). For a wrong-amount complaint, the amount that was charged. Never compute a new value
   (no halves, no sums). null if the message gives no amount.
+- `amount_text`: the amount copied character by character from the message, including words such as "about",
+  "unos", "k", "mil", "mille" or "Tausend" (for example "138.373,64", "about 9.8k", "unos 10 mil"). null if the
+  message gives no amount.
 - `transaction_date`: YYYY-MM-DD of the date written in the message, using the year of `received_at`. `received_at`
   is when the message arrived, never the transaction date: if the message itself has no date, return null.
 - `transaction_type`: TRANSFER or CASH_OUT if the message says so (in any language), otherwise UNKNOWN.
@@ -42,6 +46,7 @@ SCHEMA = {
                 "is_dispute": {"type": "boolean"},
                 "claim_type": {"type": "string", "enum": CLAIM_TYPES},
                 "claimed_amount": {"type": ["number", "null"]},
+                "amount_text": {"type": ["string", "null"]},
                 "transaction_date": {"type": ["string", "null"]},
                 "transaction_type": {"type": "string", "enum": TX_TYPES},
                 "language": {"type": "string"},
@@ -52,6 +57,7 @@ SCHEMA = {
                 "is_dispute",
                 "claim_type",
                 "claimed_amount",
+                "amount_text",
                 "transaction_date",
                 "transaction_type",
                 "language",
@@ -64,7 +70,7 @@ SCHEMA = {
 }
 
 RESULT_DDL = (
-    "is_dispute BOOLEAN, claim_type STRING, claimed_amount DOUBLE, transaction_date STRING, "
+    "is_dispute BOOLEAN, claim_type STRING, claimed_amount DOUBLE, amount_text STRING, transaction_date STRING, "
     "transaction_type STRING, language STRING, urgency STRING, summary_en STRING"
 )
 
