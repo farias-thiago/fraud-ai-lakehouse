@@ -2,7 +2,7 @@ resources:
   jobs:
     fraud_hourly:
       name: fraud-ai-lakehouse-hourly
-      description: Replays the next PaySim hours into the landing volume, then updates the pipeline
+      description: Replays the next PaySim hours, updates the pipeline, runs the LLM triage and dispute extraction, then applies the PII masks
       max_concurrent_runs: 1
       schedule:
         quartz_cron_expression: "0 0 * * * ?"

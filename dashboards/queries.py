@@ -123,12 +123,14 @@ SELECT 'Same number, lowest scores', sum(CASE WHEN rk <= k THEN is_fraud * amoun
 FROM t""",
     ),
     "llm_runs": (
-        "LLM runs",
+        "LLM triage runs",
         f"""
 SELECT started_at, split(prompt_id, '@')[0] AS prompt_version, rows, ungrounded, errors,
   round(seconds) AS seconds, round(est_input_tokens / rows) AS input_tokens_per_alert,
   round(est_output_tokens / rows) AS output_tokens_per_alert
-FROM {ops}.llm_calls""",
+FROM {ops}.llm_calls
+WHERE task = 'alert_triage'
+ORDER BY started_at DESC""",
     ),
     "disp_kpi": (
         "Disputes headline",

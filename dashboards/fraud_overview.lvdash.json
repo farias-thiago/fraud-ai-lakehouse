@@ -129,12 +129,14 @@
     },
     {
       "name": "llm_runs",
-      "displayName": "LLM runs",
+      "displayName": "LLM triage runs",
       "queryLines": [
         "SELECT started_at, split(prompt_id, '@')[0] AS prompt_version, rows, ungrounded, errors,\n",
         "  round(seconds) AS seconds, round(est_input_tokens / rows) AS input_tokens_per_alert,\n",
         "  round(est_output_tokens / rows) AS output_tokens_per_alert\n",
-        "FROM fraud_lakehouse.ops.llm_calls\n"
+        "FROM fraud_lakehouse.ops.llm_calls\n",
+        "WHERE task = 'alert_triage'\n",
+        "ORDER BY started_at DESC\n"
       ]
     },
     {
@@ -1097,7 +1099,7 @@
                 "showTitle": true,
                 "title": "Share of fraud by recommended action",
                 "showDescription": true,
-                "description": "the actions are calibrated: 99% fraud when it blocks, 6% when it releases"
+                "description": "calibration: how much of each action is really fraud"
               }
             }
           },
@@ -1153,7 +1155,7 @@
                 "showTitle": true,
                 "title": "Releasing the same number of alerts: LLM vs lowest model score",
                 "showDescription": true,
-                "description": "the LLM lets through 28 frauds; the lowest scores would let through 114"
+                "description": "releasing the alerts the LLM picks vs. the same number with the lowest model score"
               }
             }
           },
@@ -1251,7 +1253,7 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "LLM runs (ops.llm_calls)"
+                "title": "LLM triage runs (ops.llm_calls), newest first"
               }
             }
           },

@@ -8,8 +8,14 @@ CATALOG="${1:?catalog}"
 SCHEMA="${2:?landing schema}"
 VOLUME="dbfs:/Volumes/${CATALOG}/${SCHEMA}/raw"
 
-for d in transactions customers; do
-  databricks fs cp -r --overwrite "data/staging/${d}" "${VOLUME}/staging/${d}"
+for d in transactions customers disputes; do
+  if [ -d "data/staging/${d}" ]; then
+    databricks fs cp -r --overwrite "data/staging/${d}" "${VOLUME}/staging/${d}"
+  fi
 done
 databricks fs cp --overwrite data/staging/manifest.json "${VOLUME}/staging/manifest.json"
+# ground truth of the synthetic disputes: evaluation only, outside the folders the pipeline reads
+if [ -f data/staging/truth/disputes_truth.csv ]; then
+  databricks fs cp --overwrite data/staging/truth/disputes_truth.csv "${VOLUME}/truth/disputes_truth.csv"
+fi
 databricks fs ls "${VOLUME}/staging"

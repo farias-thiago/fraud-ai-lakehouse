@@ -11,7 +11,21 @@ An end-to-end fraud detection platform on Databricks, built on 6.3 million publi
 medallion lakehouse, gets scored by a machine learning model **inside the pipeline**, and the riskiest alerts are
 triaged by an LLM that returns structured, auditable decisions.
 
-> Status: work in progress. The [roadmap](#roadmap) shows what is built and what is next.
+### At a glance
+
+| | |
+|---|---|
+| **Pipeline** | 6,362,620 transactions replayed hour by hour; bronze matches the source row for row, 16 rows quarantined with the rule they broke |
+| **Model** | flags **93.5% of the fraud value** on an out-of-time test month; expected cost 64% lower than the best simple rule |
+| **LLM triage** | releases 16% of the alert queue while letting through **5× fewer frauds** than cutting the lowest scores |
+| **Disputes** | 8,543 messages in 4 languages turned into structured claims; amounts 99.99% correct, 100% matched to the right transaction |
+| **Evaluation** | every prompt change scored on a frozen sample; the gate blocked an older prompt and promoted v4 |
+| **Governance** | 33 columns classified in Unity Catalog, 12 masked; nothing personal is sent to the triage LLM |
+| **Engineering** | Asset Bundles with 5 jobs, dashboard and Genie as code; 167 unit tests in CI |
+
+Everything here was measured on the data and checked against an independent query or a ground truth; the
+findings that did not go as planned are written down too (a simulator artifact, a miscalibrated LLM judge,
+checker bugs).
 
 ---
 
@@ -27,6 +41,7 @@ triaged by an LLM that returns structured, auditable decisions.
 | **GenAI in the pipeline** | `ai_query` with JSON-schema output to triage alerts and to extract fields from multilingual free-text disputes, with grounding checks and prompt versioning |
 | **Evaluation** | MLflow GenAI evaluation of prompt versions on a frozen sample; deterministic scorers gate, a calibrated LLM judge advises |
 | **Governance** | PII classification tags and column masks in Unity Catalog, applied as code on every run |
+| **Self-service** | Genie space over a curated view, with business definitions as instructions |
 | **Engineering** | Databricks Asset Bundles (dev/prod), Python wheel artifact, GitHub Actions CI, unit tests |
 
 ---
@@ -58,7 +73,7 @@ flowchart LR
 
     subgraph CONS["Consumers"]
         DB["AI/BI dashboard"]
-        AG["Investigator agent"]
+        AG["Genie space<br/>(natural language)"]
     end
 
     K --> S
@@ -80,6 +95,9 @@ flowchart LR
     J(["Job: fraud-ai-lakehouse-hourly"]) --> R["replay<br/>(Python wheel task)"]
     R --> P["pipeline update<br/>(Lakeflow task)"]
     P --> T["triage<br/>(LLM, ai_query)"]
+    P --> X["dispute extraction<br/>(LLM, ai_query)"]
+    T --> GV["governance<br/>(PII tags + masks)"]
+    X --> GV
 ```
 
 ```mermaid
@@ -92,12 +110,13 @@ flowchart LR
 The job is scheduled hourly but deployed **paused**: the Databricks Free Edition has a daily compute quota, so runs
 are started on demand.
 
-![Job run: replay task followed by the pipeline update](docs/screenshots/03-job-run.png)
+![Hourly job: replay, pipeline, LLM tasks, governance](docs/screenshots/03-job-run.png)
 
 ### The pipeline in Databricks
 
 One Lakeflow pipeline: transactions (bronze → silver + quarantine) and customers (bronze → validated events →
-SCD2 dimension) meet in the point-in-time features, which the champion model scores into the alerts table.
+SCD2 dimension) meet in the point-in-time features, which the champion model scores into the alerts table;
+dispute messages land in bronze for the LLM extraction, next to the evaluation-only ground truth.
 
 ![Lakeflow pipeline graph](docs/screenshots/01-pipeline-dag.png)
 
@@ -121,6 +140,7 @@ All customer attributes are fake: emails use `example.com` and phones use the `5
 |---|---|---|---|
 | Bronze | `transactions_raw` | streaming table | Raw rows + source file + ingest time, `_rescued_data` for surprises |
 | Bronze | `customer_events_raw` | streaming table | Raw CDC events |
+| Bronze | `disputes_raw` | streaming table | Customer dispute messages (JSON) |
 | Silver | `transactions` | streaming table | snake_case, decimals, `event_ts`, deterministic `transaction_id`, deduplicated |
 | Silver | `transactions_quarantine` | streaming table | Rows that failed a hard rule, with `failed_rules` |
 | Silver | `customer_events` | streaming table | Validated CDC events |
@@ -129,10 +149,12 @@ All customer attributes are fake: emails use `example.com` and phones use the `5
 | Gold | `scored_transactions` | materialized view | Champion model score, decision and top SHAP reasons for every transaction |
 | Gold | `fraud_alerts` | materialized view | Transactions above the decision threshold (input of the LLM triage) |
 | Gold | `alert_triage` | Delta table (job task) | LLM triage per alert and prompt version, with grounding check |
-| Ops | `llm_calls` | Delta table (job task) | One row per LLM batch: rows, errors, ungrounded answers, seconds, tokens |
-| Bronze | `disputes_raw` | streaming table | Customer dispute messages (JSON) |
 | Gold | `dispute_extraction` | Delta table (job task) | LLM extraction per message and prompt version, with grounding checks |
 | Gold | `dispute_matches`, `feedback_labels` | views | Dispute → transaction match; fraud reports with `model_missed` |
+| Gold | `fraud_analytics` | view | Curated for Genie: scores, alerts and latest triage, commented columns, no PII |
+| ML | `fraud_model` | registered model | LightGBM in Unity Catalog with `@champion` / `@challenger` |
+| Ops | `llm_calls` | Delta table (job task) | One row per LLM batch: rows, errors, ungrounded answers, seconds, tokens |
+| Ops | `triage_eval_set`, `triage_eval_outputs`, `triage_judgements` | Delta tables | Frozen evaluation sample, candidate answers, cached judge verdicts |
 | Ops | `dispute_truth` | materialized view | Ground truth of the synthetic disputes, evaluation only |
 
 ---
@@ -334,18 +356,19 @@ flowchart LR
 
 ### Does the LLM add anything over the score?
 
-Measured on all 2,497 alerts of the out-of-time test window (the prompt never saw these labels):
+Measured on all 2,497 alerts of the out-of-time test window with the production prompt (v4); the prompt never
+saw these labels:
 
 | Decision | LLM | Model score alone, same number of alerts |
 |---|---|---|
-| **Escalate** (`HIGH`/`CRITICAL`, 343 alerts) | 341 frauds (99.4%) | 342 frauds |
-| **Release** (`RELEASE`, 468 alerts, 18.7% of the queue) | lets through **28 frauds, 17.7 M** | lets through 114 frauds, 96.6 M |
+| **Escalate** (`HIGH`/`CRITICAL`, 360 alerts) | 358 frauds (99.4%) | 358 frauds |
+| **Release** (`RELEASE`, 402 alerts, 16.1% of the queue) | lets through **18 frauds, 3.7 M** | lets through 98 frauds, 88.5 M |
 
 - To **escalate**, the LLM ties with the score: it sees the same evidence, so it cannot rank the top better
 - To **release**, it is far better: near the threshold the score is compressed, while the LLM combines the hour,
-  the destination history and the amount. It removes almost a fifth of the analyst queue and lets through
-  4× less fraud than cutting the lowest scores
-- Its actions are calibrated: 99.4% fraud when it blocks, 93.1% when it holds, 38.1% when it monitors, 6.0% when
+  the destination history and the amount. It removes a sixth of the analyst queue and lets through 5× fewer
+  frauds (24× less fraud value) than cutting the lowest scores. With prompt v3 the gap was already 4× (28 vs 114)
+- Its actions are calibrated: 99.4% fraud when it blocks, 90.2% when it holds, 36.9% when it monitors, 4.5% when
   it releases
 
 ### Prompt iterations
@@ -355,11 +378,11 @@ Measured on all 2,497 alerts of the out-of-time test window (the prompt never sa
 | v1 | first prototype (5 alerts): cited a missing average as "unusual amount" | – |
 | v2 | null fields are never evidence; numbers rounded; at most 40 words | 51 of 2,500 (2.0%) |
 | v3 | a model reason with no value is sent as `"missing: no history"`, because for the model the absence *is* the signal | **0 of 2,520** |
-| v4 | amounts rounded to 2–3 significant digits; an amount 2x+ the destination average is never "nothing unusual" (found by the evaluation gate, below) | 0 |
+| v4 | amounts rounded to 2–3 significant digits; an amount 2x+ the destination average is never "nothing unusual" (found by the evaluation gate, below) | **0 of 2,600** |
 
 All 51 v2 failures cited the same field, which pointed to a data representation problem rather than a prompt
-problem. Each full run of 2,500 alerts took 2–3 minutes with no failed call, at about 660 input and 50 output
-tokens per alert.
+problem. Each full run of about 2,500 alerts takes 2–3 minutes with no failed call; with v4 that is about
+725 input and 49 output tokens per alert.
 
 ![LLM triage page of the dashboard](docs/screenshots/07-dashboard-llm.png)
 
@@ -525,6 +548,20 @@ What it shows, all re-computed from `gold.scored_transactions`:
 
 ---
 
+## Genie: questions in plain English
+
+A Genie space over `gold.fraud_analytics`, a curated view with one row per transaction, readable column names,
+comments on every column and no personal data. The instructions pin the business definitions (precision, recall,
+"fraud caught", and model quality reported on the test window only), so answers match the dashboard.
+Space, view and sample questions live in `genie/`.
+
+![Genie answering a question about the LLM triage](docs/screenshots/09-genie.png)
+
+Checked against known answers: Genie returned 93.5% of fraud value flagged on the test window and 402 released
+alerts with 18 frauds, the same numbers as the evaluation and the dashboard.
+
+---
+
 ## Repository layout
 
 ```
@@ -539,6 +576,9 @@ src/fraud_lakehouse/disputes.py  synthetic multilingual dispute generator + grou
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
 dashboards/               AI/BI dashboard: queries, generator, .lvdash.json
+genie/                    Genie space definition and its curated view
+src/fraud_lakehouse/governance.py  PII classification and column masks
+src/fraud_lakehouse/llm/evals/     versioned evaluation baseline
 .github/workflows/ci.yml  lint, tests, bundle validate/deploy
 ```
 
@@ -550,20 +590,33 @@ Requirements: [uv](https://docs.astral.sh/uv/), the [Databricks CLI](https://doc
 a Databricks workspace (the [Free Edition](https://www.databricks.com/learn/free-edition) works) and a Kaggle API token.
 
 ```bash
-# 1. data
+# 1. data: download PaySim, split it into hourly files, generate customers and disputes
 uv sync --extra data
 uv run python scripts/download_paysim.py
 uv run python scripts/prepare_data.py --source data/raw/PS_20174392719_1491204439457_log.csv
+uv run python scripts/prepare_disputes.py --source data/raw/PS_20174392719_1491204439457_log.csv
 
-# 2. workspace (once): a catalog for the project, from a SQL editor
+# 2. workspace, once: a catalog (SQL editor) and a group whose members see PII
 #    CREATE CATALOG fraud_lakehouse;
+databricks groups create --display-name pii_readers   # then add the identity that runs the jobs
 
-# 3. deploy schemas, volume, pipeline and job, then upload the hourly files
+# 3. deploy everything (schemas, volume, pipeline, jobs, dashboard) and upload the hourly files
 databricks bundle deploy -t prod
 scripts/upload_to_volume.sh fraud_lakehouse landing
 
-# 4. replay 24 hours and update the pipeline
-databricks bundle run -t prod fraud_hourly
+# 4. replay the month and run the pipeline, then train and promote the model
+databricks bundle run -t prod fraud_hourly --params hours=743
+databricks bundle run -t prod fraud_train
+
+# 5. the next hourly run scores with @champion, triages alerts, extracts disputes and applies the masks
+databricks bundle run -t prod fraud_hourly --params hours=1
+
+# 6. evaluate the triage prompt against the baseline (fails on a regression)
+databricks bundle run -t prod fraud_genai_eval
+
+# 7. Genie: create the space once, then keep it in sync with genie/
+databricks genie create-space <warehouse_id> "$(python3 genie/space.py)" --title "Fraud AI Lakehouse"
+scripts/deploy_genie.sh <warehouse_id> <space_id>
 ```
 
 Tests: `uv run pytest`
@@ -579,12 +632,13 @@ Tests: `uv run pytest`
 - [x] LightGBM model with MLflow, `@champion` scoring inside the pipeline, champion/challenger job
 - [x] LLM alert triage with `ai_query`: structured output, grounding check, prompt-versioned cache, cost tracking
 - [x] LLM extraction of free-text disputes (4 languages), matching to transactions, feedback labels
-- [ ] Use investigated feedback labels in retraining
+- [x] Genie space over a curated view (instructions and sample questions as code)
 - [x] MLflow GenAI evaluation with a regression gate on prompt changes
 - [x] PII governance: classification tags and column masks in Unity Catalog
 - [x] AI/BI dashboard: fraud, model performance, data quality
-- [ ] Monitoring: drift and LLM cost panels
-- [ ] Investigator agent (tool calling + vector search) and Genie space
+
+Possible next steps, deliberately left out: retraining on *investigated* feedback labels (it needs a simulated
+investigation outcome), drift monitoring panels, and an investigator agent with tool calling and vector search.
 
 ---
 

@@ -129,7 +129,7 @@ def llm_page() -> list:
             "Share of fraud by recommended action",
             ["recommended_action", "fraud_share"],
             (0, 4, 3, 5),
-            description="the actions are calibrated: 99% fraud when it blocks, 6% when it releases",
+            description="calibration: how much of each action is really fraud",
         ),
         chart(
             "llm_vs_score",
@@ -148,7 +148,7 @@ def llm_page() -> list:
             "Releasing the same number of alerts: LLM vs lowest model score",
             ["policy", "missed_fraud_m"],
             (3, 4, 3, 5),
-            description="the LLM lets through 28 frauds; the lowest scores would let through 114",
+            description="releasing the alerts the LLM picks vs. the same number with the lowest model score",
         ),
         table(
             "llm_runs",
@@ -163,7 +163,7 @@ def llm_page() -> list:
                 ("input_tokens_per_alert", "Input tokens / alert"),
                 ("output_tokens_per_alert", "Output tokens / alert"),
             ],
-            "LLM runs (ops.llm_calls)",
+            "LLM triage runs (ops.llm_calls), newest first",
             (0, 9, 6, 4),
         ),
     ]
