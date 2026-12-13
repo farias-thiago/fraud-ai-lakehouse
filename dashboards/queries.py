@@ -130,4 +130,43 @@ SELECT started_at, split(prompt_id, '@')[0] AS prompt_version, rows, ungrounded,
   round(est_output_tokens / rows) AS output_tokens_per_alert
 FROM {ops}.llm_calls""",
     ),
+    "disp_kpi": (
+        "Disputes headline",
+        f"""
+WITH e AS (SELECT * FROM {G}.dispute_extraction
+           WHERE prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM {G}.dispute_extraction))
+SELECT
+  (SELECT count(*) FROM e) AS messages,
+  (SELECT count_if(is_dispute) FROM e) AS disputes,
+  (SELECT count_if(match_status <> 'NO_MATCH') / count(*) FROM {G}.dispute_matches) AS matched_share,
+  (SELECT count(*) FROM {G}.feedback_labels) AS fraud_reports,
+  (SELECT count_if(model_missed) FROM {G}.feedback_labels) AS reports_model_missed,
+  (SELECT count_if(NOT amount_grounded OR NOT date_grounded) / count(*) FROM e) AS ungrounded_rate""",
+    ),
+    "disp_claims": (
+        "Disputes by claim type and language",
+        f"""
+SELECT claim_type, language, count(*) AS messages
+FROM {G}.dispute_extraction
+WHERE prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM {G}.dispute_extraction)
+GROUP BY 1, 2""",
+    ),
+    "disp_eval": (
+        "Extraction accuracy by prompt version (synthetic ground truth)",
+        f"""
+SELECT split(e.prompt_id, '@')[0] AS prompt_version, f.field, 1 - avg(f.ok) AS error_rate
+FROM {G}.dispute_extraction e
+JOIN {ops}.dispute_truth t USING (dispute_id)
+LATERAL VIEW inline(array(
+  named_struct('field', 'Amount', 'ok', CASE WHEN (t.written_amount IS NULL AND coalesce(e.amount_value, e.claimed_amount) IS NULL)
+    OR abs(coalesce(e.amount_value, e.claimed_amount) - t.written_amount) <= 0.005 * t.written_amount + 0.01
+    THEN 1 ELSE 0 END),
+  named_struct('field', 'Date', 'ok', CASE WHEN (NOT t.states_date AND e.transaction_date IS NULL)
+    OR (t.states_date AND e.transaction_date = date_add(DATE'2025-01-01', CAST(floor((t.step - 1) / 24) AS INT)))
+    THEN 1 ELSE 0 END),
+  named_struct('field', 'Claim type', 'ok', CASE WHEN e.claim_type = t.claim_type THEN 1 ELSE 0 END)
+)) f
+WHERE e.prompt_id NOT LIKE 'dispute-v1%'
+GROUP BY 1, 2""",
+    ),
 }

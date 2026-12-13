@@ -24,7 +24,7 @@ triaged by an LLM that returns structured, auditable decisions.
 | **Data quality** | Hard rules that drop and quarantine rows (with the failed rule names), soft rules that only measure |
 | **CDC / SCD Type 2** | Customer dimension built from a CDC feed with `AUTO CDC`, including deletes and out-of-order events |
 | **Machine learning in the pipeline** | LightGBM model tracked in MLflow, registered in Unity Catalog as `@champion`, scored by the pipeline |
-| **GenAI in the pipeline** | `ai_query` with JSON-schema output to triage top alerts and to extract fields from free-text disputes |
+| **GenAI in the pipeline** | `ai_query` with JSON-schema output to triage alerts and to extract fields from multilingual free-text disputes, with grounding checks and prompt versioning |
 | **Evaluation** | MLflow GenAI evaluation (LLM-as-judge) used as a CI gate for prompt changes |
 | **Governance** | PII column masks, tags, comments and lineage in Unity Catalog |
 | **Engineering** | Databricks Asset Bundles (dev/prod), Python wheel artifact, GitHub Actions CI, unit tests |
@@ -130,6 +130,10 @@ All customer attributes are fake: emails use `example.com` and phones use the `5
 | Gold | `fraud_alerts` | materialized view | Transactions above the decision threshold (input of the LLM triage) |
 | Gold | `alert_triage` | Delta table (job task) | LLM triage per alert and prompt version, with grounding check |
 | Ops | `llm_calls` | Delta table (job task) | One row per LLM batch: rows, errors, ungrounded answers, seconds, tokens |
+| Bronze | `disputes_raw` | streaming table | Customer dispute messages (JSON) |
+| Gold | `dispute_extraction` | Delta table (job task) | LLM extraction per message and prompt version, with grounding checks |
+| Gold | `dispute_matches`, `feedback_labels` | views | Dispute → transaction match; fraud reports with `model_missed` |
+| Ops | `dispute_truth` | materialized view | Ground truth of the synthetic disputes, evaluation only |
 
 ---
 
@@ -360,6 +364,65 @@ tokens per alert.
 
 ---
 
+## Customer disputes: free text in, structured labels out
+
+In real fraud operations, labels arrive late and through customers: "I did not make this transfer". The project
+simulates that feed and uses an LLM to turn it into data the platform can use.
+
+```mermaid
+flowchart LR
+    M["Dispute messages<br/>EN · ES · FR · DE<br/>(JSON, hourly)"] --> B["bronze.disputes_raw<br/>Auto Loader"]
+    B --> X["ai_query extraction<br/>claim · amount text · date<br/>type · language · summary"]
+    X --> P["amount parser<br/>(Python UDF, tested)"]
+    P --> E["gold.dispute_extraction"]
+    E --> MT["gold.dispute_matches<br/>(SQL: customer, amount, date)"]
+    MT --> F["gold.feedback_labels<br/>model missed + customer reported"]
+```
+
+**The data.** `scripts/prepare_disputes.py` writes 8,543 messages (4,690 English, 1,694 Spanish, 1,290 French,
+869 German): 60% of fraud victims report (3,700 unauthorized transactions, 1,228 account takeovers), some legit
+customers dispute anyway (2,210 "friendly fraud" claims, 1,105 wrong-amount complaints) and 300 messages are not
+disputes at all. Amounts are written in local styles (`$9,839.64`, `138.373,64`, `about 9.8k`, `unos 10 mil`),
+some messages omit the amount or the date, a few get the amount wrong. The ground truth sits in a separate table
+used only for evaluation; the share of friendly fraud is a synthetic assumption.
+
+**Accuracy against the ground truth** (all 8,543 messages):
+
+| Field | v2 | v3 |
+|---|---:|---:|
+| Is it a dispute? | 100% | 100% |
+| Claim type (4 classes + not a dispute) | 100% | 100% |
+| Date, including `null` when the message has none | 100% | 100% |
+| Language | 100% | 100% |
+| **Amount** | 95.7% | **99.99%** |
+| Transaction type (`UNKNOWN` when the message does not say) | 99.8% | 99.7% |
+
+**What each prompt version fixed**, all found by the SQL grounding checks or the evaluation:
+
+| Version | Problem found | Fix |
+|---|---|---|
+| v1 | filled a missing date with the date the message arrived (28 of 500); once returned *half* of a written amount | instructions: `received_at` is never the transaction date; never compute a value |
+| v2 | misread 4.3% of amounts: European separators (`138.373,64` → 13,837.64) and dropped multipliers (`10000.0k` → 10,000) | the LLM copies the amount **verbatim** (`amount_text`); a unit-tested parser converts it, round-trip tested against every format the generator writes |
+| v3 | the string `"null"` instead of a JSON null in 427 answers (not a hallucination, a format slip) | normalised in SQL and applied to stored rows without a new LLM call |
+
+The LLM is good at *finding* information in text and unreliable at arithmetic on it, so the design gives each job
+to the right tool. A full run over 8,543 messages takes about 4–6 minutes with no failed call.
+
+**Matching and feedback** (SQL, no LLM):
+
+- 8,235 of 8,243 disputes matched to a transaction, **all of them the right one**. The 8 without a match are
+  fraud reports on zero-amount transactions that the data quality rules quarantined, so they are not in silver
+- The model let **2,358** frauds through without an alert; customers reported **1,392 of them (59%)**. Those are
+  the examples the model needs most
+- But customer reports are **noisy labels**: only 69% of the 7,130 matched fraud reports are fraud, and among
+  reports on transactions the model did not alert on, 2,182 of 3,574 are false. `gold.feedback_labels` therefore
+  feeds an investigation queue, not the training set directly: retraining on raw reports would teach the model to
+  believe friendly fraud
+
+![Disputes page of the dashboard](docs/screenshots/08-dashboard-disputes.png)
+
+---
+
 ## Dashboard
 
 An AI/BI dashboard deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
@@ -387,7 +450,8 @@ src/pipeline/             Lakeflow sources: bronze.sql, silver_transactions.py, 
 src/pipeline/             ... gold_features.sql, gold_scoring.py (model inside the pipeline)
 src/fraud_lakehouse/      Python package (wheel): timeline, split, customer CDC generator, replay
 src/fraud_lakehouse/ml/   features, cost metrics, MLflow pyfunc model, training job, chart styles
-src/fraud_lakehouse/llm/  triage prompt (versioned), JSON schema, triage job with grounding check
+src/fraud_lakehouse/llm/  triage and dispute prompts (versioned), JSON schemas, LLM jobs, amount parser
+src/fraud_lakehouse/disputes.py  synthetic multilingual dispute generator + ground truth
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
 dashboards/               AI/BI dashboard: queries, generator, .lvdash.json
@@ -430,7 +494,8 @@ Tests: `uv run pytest`
 - [x] Point-in-time features
 - [x] LightGBM model with MLflow, `@champion` scoring inside the pipeline, champion/challenger job
 - [x] LLM alert triage with `ai_query`: structured output, grounding check, prompt-versioned cache, cost tracking
-- [ ] LLM extraction of free-text disputes, feeding labels back to training
+- [x] LLM extraction of free-text disputes (4 languages), matching to transactions, feedback labels
+- [ ] Use investigated feedback labels in retraining
 - [ ] MLflow GenAI evaluation as a CI gate
 - [ ] Governance: masks, tags, lineage
 - [x] AI/BI dashboard: fraud, model performance, data quality

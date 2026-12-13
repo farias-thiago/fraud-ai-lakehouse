@@ -169,6 +169,72 @@ def llm_page() -> list:
     ]
 
 
+def colored_bar(name, ds, x_enc, y_enc, color_enc, title, fields, pos, description=None, group=False):
+    w = chart(name, ds, "bar", x_enc, y_enc, title, fields, pos, description)
+    w["widget"]["spec"]["encodings"]["color"] = color_enc
+    if group:
+        w["widget"]["spec"]["mark"] = {"layout": "group"}
+    return w
+
+
+def disputes_page() -> list:
+    return [
+        text(
+            "disp_title",
+            [
+                "## Customer disputes\n",
+                "\n",
+                "Free-text messages in English, Spanish, French and German. `ai_query` extracts the claim, the amount "
+                "(copied verbatim, converted by a tested parser), the date, the language and a summary; SQL matches each "
+                "dispute to a transaction. Fraud reports on transactions the model did **not** alert on go to an "
+                "investigation queue: customer reports are noisy labels (friendly fraud), so they are not used for "
+                "retraining as they are.\n",
+            ],
+            0,
+            0,
+            6,
+            2,
+        ),
+        counter("disp_messages", "disp_kpi", "messages", "Messages", INT, 0, 2),
+        counter("disp_disputes", "disp_kpi", "disputes", "Disputes", INT, 1, 2),
+        counter("disp_matched", "disp_kpi", "matched_share", "Matched to a transaction", PCT, 2, 2),
+        counter("disp_reports", "disp_kpi", "fraud_reports", "Fraud reports", INT, 3, 2),
+        counter("disp_missed", "disp_kpi", "reports_model_missed", "Reports the model missed", INT, 4, 2),
+        counter("disp_ungrounded", "disp_kpi", "ungrounded_rate", "Ungrounded answers", PCT, 5, 2),
+        colored_bar(
+            "disp_claims",
+            "disp_claims",
+            {"fieldName": "messages", "scale": {"type": "quantitative"}, "displayName": "Messages"},
+            {
+                "fieldName": "claim_type",
+                "scale": {"type": "categorical", "sort": {"by": "x-reversed"}},
+                "displayName": "Claim type (extracted)",
+            },
+            {"fieldName": "language", "scale": {"type": "categorical"}, "displayName": "Language"},
+            "What customers write about, by language",
+            ["claim_type", "language", "messages"],
+            (0, 4, 3, 5),
+        ),
+        colored_bar(
+            "disp_eval",
+            "disp_eval",
+            {"fieldName": "field", "scale": {"type": "categorical"}, "displayName": "Field"},
+            {
+                "fieldName": "error_rate",
+                "scale": {"type": "quantitative"},
+                "displayName": "Error rate",
+                "format": PCT,
+            },
+            {"fieldName": "prompt_version", "scale": {"type": "categorical"}, "displayName": "Prompt"},
+            "Extraction error rate against the synthetic ground truth",
+            ["field", "prompt_version", "error_rate"],
+            (3, 4, 3, 5),
+            description="v2: the LLM converts amounts itself (4.3% wrong); v3: it copies them and code converts (0.01%)",
+            group=True,
+        ),
+    ]
+
+
 def build() -> dict:
     day = {"fieldName": "day", "scale": {"type": "temporal"}, "displayName": "Day"}
     layout = [
@@ -264,6 +330,12 @@ def build() -> dict:
                 "name": "llm",
                 "displayName": "LLM triage",
                 "layout": llm_page(),
+                "pageType": "PAGE_TYPE_CANVAS",
+            },
+            {
+                "name": "disputes",
+                "displayName": "Disputes",
+                "layout": disputes_page(),
                 "pageType": "PAGE_TYPE_CANVAS",
             },
         ],

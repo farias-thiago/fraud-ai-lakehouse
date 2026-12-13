@@ -136,6 +136,51 @@
         "  round(est_output_tokens / rows) AS output_tokens_per_alert\n",
         "FROM fraud_lakehouse.ops.llm_calls\n"
       ]
+    },
+    {
+      "name": "disp_kpi",
+      "displayName": "Disputes headline",
+      "queryLines": [
+        "WITH e AS (SELECT * FROM fraud_lakehouse.gold.dispute_extraction\n",
+        "           WHERE prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM fraud_lakehouse.gold.dispute_extraction))\n",
+        "SELECT\n",
+        "  (SELECT count(*) FROM e) AS messages,\n",
+        "  (SELECT count_if(is_dispute) FROM e) AS disputes,\n",
+        "  (SELECT count_if(match_status <> 'NO_MATCH') / count(*) FROM fraud_lakehouse.gold.dispute_matches) AS matched_share,\n",
+        "  (SELECT count(*) FROM fraud_lakehouse.gold.feedback_labels) AS fraud_reports,\n",
+        "  (SELECT count_if(model_missed) FROM fraud_lakehouse.gold.feedback_labels) AS reports_model_missed,\n",
+        "  (SELECT count_if(NOT amount_grounded OR NOT date_grounded) / count(*) FROM e) AS ungrounded_rate\n"
+      ]
+    },
+    {
+      "name": "disp_claims",
+      "displayName": "Disputes by claim type and language",
+      "queryLines": [
+        "SELECT claim_type, language, count(*) AS messages\n",
+        "FROM fraud_lakehouse.gold.dispute_extraction\n",
+        "WHERE prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM fraud_lakehouse.gold.dispute_extraction)\n",
+        "GROUP BY 1, 2\n"
+      ]
+    },
+    {
+      "name": "disp_eval",
+      "displayName": "Extraction accuracy by prompt version (synthetic ground truth)",
+      "queryLines": [
+        "SELECT split(e.prompt_id, '@')[0] AS prompt_version, f.field, 1 - avg(f.ok) AS error_rate\n",
+        "FROM fraud_lakehouse.gold.dispute_extraction e\n",
+        "JOIN fraud_lakehouse.ops.dispute_truth t USING (dispute_id)\n",
+        "LATERAL VIEW inline(array(\n",
+        "  named_struct('field', 'Amount', 'ok', CASE WHEN (t.written_amount IS NULL AND coalesce(e.amount_value, e.claimed_amount) IS NULL)\n",
+        "    OR abs(coalesce(e.amount_value, e.claimed_amount) - t.written_amount) <= 0.005 * t.written_amount + 0.01\n",
+        "    THEN 1 ELSE 0 END),\n",
+        "  named_struct('field', 'Date', 'ok', CASE WHEN (NOT t.states_date AND e.transaction_date IS NULL)\n",
+        "    OR (t.states_date AND e.transaction_date = date_add(DATE'2025-01-01', CAST(floor((t.step - 1) / 24) AS INT)))\n",
+        "    THEN 1 ELSE 0 END),\n",
+        "  named_struct('field', 'Claim type', 'ok', CASE WHEN e.claim_type = t.claim_type THEN 1 ELSE 0 END)\n",
+        ")) f\n",
+        "WHERE e.prompt_id NOT LIKE 'dispute-v1%'\n",
+        "GROUP BY 1, 2\n"
+      ]
     }
   ],
   "pages": [
@@ -1215,6 +1260,462 @@
             "y": 9,
             "width": 6,
             "height": 4
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS"
+    },
+    {
+      "name": "disputes",
+      "displayName": "Disputes",
+      "layout": [
+        {
+          "widget": {
+            "name": "disp_title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Customer disputes\n",
+                "\n",
+                "Free-text messages in English, Spanish, French and German. `ai_query` extracts the claim, the amount (copied verbatim, converted by a tested parser), the date, the language and a summary; SQL matches each dispute to a transaction. Fraud reports on transactions the model did **not** alert on go to an investigation queue: customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are.\n"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_messages",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "messages",
+                      "expression": "`messages`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "messages",
+                  "displayName": "Messages",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Messages"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_disputes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "disputes",
+                      "expression": "`disputes`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "disputes",
+                  "displayName": "Disputes",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Disputes"
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_matched",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "matched_share",
+                      "expression": "`matched_share`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "matched_share",
+                  "displayName": "Matched to a transaction",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Matched to a transaction"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_reports",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "fraud_reports",
+                      "expression": "`fraud_reports`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "fraud_reports",
+                  "displayName": "Fraud reports",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud reports"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_missed",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "reports_model_missed",
+                      "expression": "`reports_model_missed`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "reports_model_missed",
+                  "displayName": "Reports the model missed",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Reports the model missed"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_ungrounded",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_kpi",
+                  "fields": [
+                    {
+                      "name": "ungrounded_rate",
+                      "expression": "`ungrounded_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "ungrounded_rate",
+                  "displayName": "Ungrounded answers",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Ungrounded answers"
+              }
+            }
+          },
+          "position": {
+            "x": 5,
+            "y": 2,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_claims",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_claims",
+                  "fields": [
+                    {
+                      "name": "claim_type",
+                      "expression": "`claim_type`"
+                    },
+                    {
+                      "name": "language",
+                      "expression": "`language`"
+                    },
+                    {
+                      "name": "messages",
+                      "expression": "`messages`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "messages",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Messages"
+                },
+                "y": {
+                  "fieldName": "claim_type",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "x-reversed"
+                    }
+                  },
+                  "displayName": "Claim type (extracted)"
+                },
+                "color": {
+                  "fieldName": "language",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Language"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "What customers write about, by language"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "disp_eval",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "disp_eval",
+                  "fields": [
+                    {
+                      "name": "field",
+                      "expression": "`field`"
+                    },
+                    {
+                      "name": "prompt_version",
+                      "expression": "`prompt_version`"
+                    },
+                    {
+                      "name": "error_rate",
+                      "expression": "`error_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "field",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Field"
+                },
+                "y": {
+                  "fieldName": "error_rate",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Error rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "prompt_version",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Prompt"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Extraction error rate against the synthetic ground truth",
+                "showDescription": true,
+                "description": "v2: the LLM converts amounts itself (4.3% wrong); v3: it copies them and code converts (0.01%)"
+              },
+              "mark": {
+                "layout": "group"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 4,
+            "width": 3,
+            "height": 5
           }
         }
       ],
