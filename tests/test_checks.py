@@ -76,7 +76,7 @@ def test_gate_passes_within_tolerance_and_fails_beyond():
     base = {
         "schema_ok": 1.0,
         "grounded": 1.0,
-        "faithful_explanation": 0.9,
+        "consistent_claims": 0.95,
         "concise": 1.0,
         "block_precision": 0.99,
         "fraud_released_share": 0.03,
@@ -89,3 +89,43 @@ def test_gate_passes_within_tolerance_and_fails_beyond():
 
 def test_gate_flags_missing_metrics():
     assert gate({}, {"grounded": 1.0}, rules=GATE[:2]) != []
+
+
+from fraud_lakehouse.llm.checks import consistent_claims  # noqa: E402
+
+CTX2 = json.dumps(
+    {
+        "amount": 1637875.33,
+        "hour_of_day": 13,
+        "amount_vs_dest_avg": 8.502,
+        "score": 0.0214,
+        "decision_threshold": 0.02,
+        "top_reasons": [{"feature": "hour_of_day", "value": "13.0", "contribution": 3.2}],
+    }
+)
+
+
+def test_rounded_numbers_are_consistent():
+    # 1,638,000 is written to the thousand, so it is a valid rounding of 1,637,875.33
+    assert consistent_claims(CTX2, "Score 0.02, amount about 1,638,000 at 13:00")[0]
+    assert consistent_claims(CTX2, "Score 0.02, amount 1,637,875 at 13h, 8.5x the average")[0]
+    assert consistent_claims(CTX2, "Amount 1.6 million, 9x the destination average")[0] is False  # 9 vs 8.5
+
+
+def test_a_wrong_digit_is_caught():
+    ok, why = consistent_claims(CTX2, "Amount 1,638,875 is 8.5 times destination's average")
+    assert not ok and "1,638,875" in why
+
+
+def test_calling_a_big_amount_normal_is_caught():
+    assert not consistent_claims(CTX2, "Low score (0.02) with no unusual evidence")[0]
+    assert not consistent_claims(CTX2, "Low amount anomaly")[0]
+    small = json.dumps({"amount_vs_dest_avg": 0.4, "score": 0.05})
+    assert consistent_claims(small, "Low score (0.05) with no unusual evidence")[0]
+
+
+def test_gate_is_not_decided_by_float_rounding():
+    base = {"fraud_released_share": 0.03}
+    rules = [r for r in GATE if r.metric == "fraud_released_share"]
+    assert gate({"fraud_released_share": 0.04}, base, rules) == []  # exactly at the tolerance passes
+    assert gate({"fraud_released_share": 0.05}, base, rules) != []  # two more released frauds fail

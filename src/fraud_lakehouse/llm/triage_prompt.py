@@ -3,10 +3,12 @@
 import hashlib
 import json
 
-PROMPT_VERSION = "triage-v3"
+PROMPT_VERSION = "triage-v4"
 # v2: null fields are never evidence; rounded numbers; at most 40 words
 # v3: a model reason whose value is missing is sent as "missing: no history" (the absence is the signal), so the
 #     LLM can cite it truthfully; v2 cited the absent field in 2.1% of answers
+# v4: the evaluation gate found 11 of 200 v3 explanations inconsistent with their alert: 4 large amounts copied
+#     with a wrong digit, 7 "no unusual evidence" while the amount was 2.9x to 50x the destination average
 
 INSTRUCTIONS = """You are a fraud analyst triaging alerts raised by a machine learning model on mobile-money \
 transactions (transfers and cash-outs).
@@ -21,7 +23,10 @@ Rules:
   "missing: no history" means the absence of history itself raised the score: you may cite it as such.
 - `evidence` must list only field names that appear in the JSON with a non-null value.
 - `explanation`: at most 40 words, plain English, citing the decisive evidence with its value. Round numbers:
-  amounts with thousands separators and no decimals, ratios to one decimal, the score to two decimals.
+  amounts to two or three significant digits (1,290,224.10 -> "1.29 million", 54,652.30 -> "55,000"), never all their
+  digits; ratios to one decimal; the score to two decimals.
+- Before writing that nothing is unusual, read `amount_vs_dest_avg`: when it is 2 or more, the amount IS unusual for
+  that destination; say so ("about 4x what the destination usually receives").
 - Typical fraud: a transfer to a destination account followed by a cash-out, often at night, often a large amount
   for what the destination usually receives. A destination that receives many transfers can be a mule account.
 - If the evidence is weak (score close to the threshold, nothing unusual), say so and choose a low risk level.

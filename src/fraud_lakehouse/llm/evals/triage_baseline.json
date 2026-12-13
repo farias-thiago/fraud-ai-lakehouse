@@ -1,12 +1,19 @@
 {
-  "prompt_id": "bootstrap",
-  "note": "Placeholder until the first evaluation of the production prompt; replaced through a pull request.",
+  "prompt_id": "triage-v3@10ca551fc523",
+  "judge": "faithful-v3 (databricks-qwen3-next-80b-a3b-instruct), advisory",
+  "eval_set": "ops.triage_eval_set: 200 test-window alerts, 100 fraud and 100 legit",
+  "measured_at": "2026-12-12",
   "metrics": {
     "schema_ok": 1.0,
-    "grounded": 0.0,
-    "faithful_explanation": 0.0,
-    "concise": 0.0,
-    "block_precision": 0.0,
-    "fraud_released_share": 1.0
+    "grounded": 1.0,
+    "concise": 1.0,
+    "consistent_claims": 0.945,
+    "block_precision": 1.0,
+    "fraud_released_share": 0.03
+  },
+  "advisory": {
+    "faithful_explanation": 0.815,
+    "judge_agreement": 0.83,
+    "judge_coverage": 1.0
   }
 }
