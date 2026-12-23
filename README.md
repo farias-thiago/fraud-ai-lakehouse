@@ -11,6 +11,9 @@ An end-to-end fraud detection platform on Databricks, built on 6.3 million publi
 medallion lakehouse, gets scored by a machine learning model **inside the pipeline**, and the riskiest alerts are
 triaged by an LLM that returns structured, auditable decisions.
 
+**[Open the Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)**: results, LLM triage, disputes and a metric guide, in a light
+and a dark theme.
+
 ### At a glance
 
 | | |
@@ -541,7 +544,7 @@ and a dispute message reads `[redacted: 112 chars]`, while claim type, extracted
 Two views over the same SQL, kept in one place (`dashboards/queries.py`) so it can be tested on the warehouse first.
 Model metrics come from the out-of-time test window only; the training period would flatter them.
 
-- **Risk Intelligence report** (`dashboards/report/build_report.py`): runs those queries on a SQL warehouse and
+- **[Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)** (`dashboards/report/build_report.py`): runs those queries on a SQL warehouse and
   writes one self-contained HTML file with inline SVG charts and a light and a dark theme. Each KPI shows the
   model's number, its change against the full-balance rule (the strongest simple alternative) and a daily trend
   over validation and test. An Information & rules page defines every metric, the baseline, the windows
