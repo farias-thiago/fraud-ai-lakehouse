@@ -385,8 +385,8 @@ problem. Each full run of about 2,500 alerts takes 2–3 minutes with no failed 
 725 input and 49 output tokens per alert.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/07-dashboard-llm-dark.png">
-  <img src="docs/screenshots/07-dashboard-llm.png" alt="LLM triage page of the dashboard">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/report/ri-triage-dark.png">
+  <img src="docs/screenshots/report/ri-triage-light.png" alt="LLM triage page of the Risk Intelligence report">
 </picture>
 
 ---
@@ -447,8 +447,8 @@ to the right tool. A full run over 8,543 messages takes about 4–6 minutes with
   believe friendly fraud
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/08-dashboard-disputes-dark.png">
-  <img src="docs/screenshots/08-dashboard-disputes.png" alt="Disputes page of the dashboard">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/report/ri-disputes-dark.png">
+  <img src="docs/screenshots/report/ri-disputes-light.png" alt="Disputes page of the Risk Intelligence report">
 </picture>
 
 ---
@@ -538,17 +538,20 @@ and a dispute message reads `[redacted: 112 chars]`, while claim type, extracted
 
 ## Dashboard
 
-An AI/BI dashboard deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
-`dashboards/build_dashboard.py` so every query lives in code and can be tested on the warehouse first).
+Two views over the same SQL, kept in one place (`dashboards/queries.py`) so it can be tested on the warehouse first.
 Model metrics come from the out-of-time test window only; the training period would flatter them.
 
-Each KPI card shows the model's number with a comparison in gray under it: the full-balance rule (the strongest
-simple alternative) on the overview, the model alone on the LLM page. One data color (blue) for the model, gray
-for what it is compared with, a light and a dark theme, and a daily trend over validation and test under each card.
+- **Risk Intelligence report** (`dashboards/report/build_report.py`): runs those queries on a SQL warehouse and
+  writes one self-contained HTML file with inline SVG charts and a light and a dark theme. Each KPI shows the
+  model's number, its change against the full-balance rule (the strongest simple alternative) and a daily trend
+  over validation and test. Teal is the model, gray what it is compared with, amber a warning; both themes pass
+  a palette check for lightness, color-blind separation and contrast.
+- **AI/BI dashboard** deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
+  `dashboards/build_dashboard.py`), for exploring the same numbers inside Databricks.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/04-dashboard-dark.png">
-  <img src="docs/screenshots/04-dashboard.png" alt="Fraud AI Lakehouse dashboard">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/report/ri-overview-dark.png">
+  <img src="docs/screenshots/report/ri-overview-light.png" alt="Overview page of the Risk Intelligence report">
 </picture>
 
 What it shows, all re-computed from `gold.scored_transactions`:
@@ -560,6 +563,13 @@ What it shows, all re-computed from `gold.scored_transactions`:
   Jan 17, which is why the test window has a much higher fraud rate than training
 - Most alerts are driven by the amount compared with what the destination usually receives
 - Data quality: 16 rows quarantined, and the two balance rules fail on 25.7% and 32.2% of the rows
+
+The AI/BI dashboard in Databricks:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/04-dashboard-dark.png">
+  <img src="docs/screenshots/04-dashboard.png" alt="AI/BI dashboard in Databricks" width="640">
+</picture>
 
 ---
 
@@ -590,7 +600,7 @@ src/fraud_lakehouse/llm/  triage and dispute prompts (versioned), JSON schemas, 
 src/fraud_lakehouse/disputes.py  synthetic multilingual dispute generator + ground truth
 scripts/                  download, prepare and upload the data
 tests/                    pytest unit tests
-dashboards/               AI/BI dashboard: queries, generator, .lvdash.json
+dashboards/               AI/BI dashboard (queries, generator, .lvdash.json) and the HTML report
 genie/                    Genie space definition and its curated view
 src/fraud_lakehouse/governance.py  PII classification and column masks
 src/fraud_lakehouse/llm/evals/     versioned evaluation baseline
