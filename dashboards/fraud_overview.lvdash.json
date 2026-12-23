@@ -1,6 +1,104 @@
 {
   "datasets": [
     {
+      "name": "cmp",
+      "displayName": "Model vs full-balance rule, test window",
+      "queryLines": [
+        "WITH w AS (\n",
+        "  SELECT CASE WHEN step > 600 THEN 'test' ELSE 'validation' END AS win, date(event_ts) AS day,\n",
+        "    is_fraud, amount, is_alert, (type IN ('TRANSFER', 'CASH_OUT') AND old_balance_orig > 0 AND abs(amount / old_balance_orig - 1) <= 1e-5) AS rule_alert\n",
+        "  FROM fraud_lakehouse.gold.scored_transactions WHERE step > 500),\n",
+        "p AS (\n",
+        "  SELECT win, day, is_fraud, amount, 'model' AS policy, is_alert AS alert FROM w\n",
+        "  UNION ALL SELECT win, day, is_fraud, amount, 'rule', rule_alert FROM w)\n",
+        "SELECT\n",
+        "  max(CASE WHEN policy = 'model' THEN cost END) AS cost_model,\n",
+        "  max(CASE WHEN policy = 'rule' THEN cost END) AS cost_rule,\n",
+        "  max(CASE WHEN policy = 'model' THEN value_caught END) AS caught_model,\n",
+        "  max(CASE WHEN policy = 'rule' THEN value_caught END) AS caught_rule,\n",
+        "  max(CASE WHEN policy = 'model' THEN alerts END) AS alerts_model,\n",
+        "  max(CASE WHEN policy = 'rule' THEN alerts END) AS alerts_rule\n",
+        "FROM (SELECT policy, count_if(alert) AS alerts,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(count_if(alert), 0) AS precision,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(sum(is_fraud), 0) AS recall,\n",
+        "  sum(CASE WHEN alert AND is_fraud = 1 THEN amount END) / sum(CASE WHEN is_fraud = 1 THEN amount END) AS value_caught,\n",
+        "  sum(CASE WHEN NOT alert AND is_fraud = 1 THEN amount ELSE 0 END) + 25 * count_if(alert) AS cost FROM p WHERE win = 'test' GROUP BY 1)\n"
+      ]
+    },
+    {
+      "name": "cmp_daily",
+      "displayName": "Model metrics per day, validation and test",
+      "queryLines": [
+        "WITH w AS (\n",
+        "  SELECT CASE WHEN step > 600 THEN 'test' ELSE 'validation' END AS win, date(event_ts) AS day,\n",
+        "    is_fraud, amount, is_alert, (type IN ('TRANSFER', 'CASH_OUT') AND old_balance_orig > 0 AND abs(amount / old_balance_orig - 1) <= 1e-5) AS rule_alert\n",
+        "  FROM fraud_lakehouse.gold.scored_transactions WHERE step > 500),\n",
+        "p AS (\n",
+        "  SELECT win, day, is_fraud, amount, 'model' AS policy, is_alert AS alert FROM w\n",
+        "  UNION ALL SELECT win, day, is_fraud, amount, 'rule', rule_alert FROM w)\n",
+        "SELECT day, count_if(alert) AS alerts,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(count_if(alert), 0) AS precision,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(sum(is_fraud), 0) AS recall,\n",
+        "  sum(CASE WHEN alert AND is_fraud = 1 THEN amount END) / sum(CASE WHEN is_fraud = 1 THEN amount END) AS value_caught,\n",
+        "  sum(CASE WHEN NOT alert AND is_fraud = 1 THEN amount ELSE 0 END) + 25 * count_if(alert) AS cost\n",
+        "FROM p WHERE policy = 'model'\n",
+        "GROUP BY 1\n"
+      ]
+    },
+    {
+      "name": "scorecard",
+      "displayName": "Scorecard: model vs rule on both windows",
+      "queryLines": [
+        "WITH w AS (\n",
+        "  SELECT CASE WHEN step > 600 THEN 'test' ELSE 'validation' END AS win, date(event_ts) AS day,\n",
+        "    is_fraud, amount, is_alert, (type IN ('TRANSFER', 'CASH_OUT') AND old_balance_orig > 0 AND abs(amount / old_balance_orig - 1) <= 1e-5) AS rule_alert\n",
+        "  FROM fraud_lakehouse.gold.scored_transactions WHERE step > 500),\n",
+        "p AS (\n",
+        "  SELECT win, day, is_fraud, amount, 'model' AS policy, is_alert AS alert FROM w\n",
+        "  UNION ALL SELECT win, day, is_fraud, amount, 'rule', rule_alert FROM w),\n",
+        "m AS (SELECT win, policy, count_if(alert) AS alerts,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(count_if(alert), 0) AS precision,\n",
+        "  count_if(alert AND is_fraud = 1) / nullif(sum(is_fraud), 0) AS recall,\n",
+        "  sum(CASE WHEN alert AND is_fraud = 1 THEN amount END) / sum(CASE WHEN is_fraud = 1 THEN amount END) AS value_caught,\n",
+        "  sum(CASE WHEN NOT alert AND is_fraud = 1 THEN amount ELSE 0 END) + 25 * count_if(alert) AS cost FROM p GROUP BY 1, 2),\n",
+        "l AS (\n",
+        "  SELECT win, policy, 1 AS ord, 'Expected cost' AS metric, concat('$', format_number(cost / 1e6, 1), 'M') AS v FROM m\n",
+        "  UNION ALL SELECT win, policy, 2, 'Fraud value caught', concat(format_number(value_caught * 100, 1), '%') FROM m\n",
+        "  UNION ALL SELECT win, policy, 3, 'Recall (frauds flagged)', concat(format_number(recall * 100, 1), '%') FROM m\n",
+        "  UNION ALL SELECT win, policy, 4, 'Precision (alerts that are fraud)', concat(format_number(precision * 100, 1), '%') FROM m\n",
+        "  UNION ALL SELECT win, policy, 5, 'Alerts', format_number(alerts, 0) FROM m)\n",
+        "SELECT metric,\n",
+        "  max(CASE WHEN win = 'test' AND policy = 'model' THEN v END) AS model_test,\n",
+        "  max(CASE WHEN win = 'test' AND policy = 'rule' THEN v END) AS rule_test,\n",
+        "  max(CASE WHEN win = 'validation' AND policy = 'model' THEN v END) AS model_validation,\n",
+        "  max(CASE WHEN win = 'validation' AND policy = 'rule' THEN v END) AS rule_validation,\n",
+        "  min(ord) AS ord\n",
+        "FROM l GROUP BY metric\n",
+        "ORDER BY ord\n"
+      ]
+    },
+    {
+      "name": "llm_cmp",
+      "displayName": "LLM triage against the model alone",
+      "queryLines": [
+        "WITH t AS (\n",
+        "  SELECT *, row_number() OVER (ORDER BY score, amount) AS rk,\n",
+        "    count_if(recommended_action = 'RELEASE') OVER () AS k\n",
+        "  FROM fraud_lakehouse.gold.alert_triage WHERE prompt_id = (SELECT max_by(prompt_id, triaged_at) FROM fraud_lakehouse.gold.alert_triage) AND step > 600)\n",
+        "SELECT\n",
+        "  avg(CASE WHEN risk_level IN ('HIGH', 'CRITICAL') THEN is_fraud END) AS escalated_fraud_share,\n",
+        "  avg(is_fraud) AS alert_fraud_share,\n",
+        "  count_if(risk_level IN ('HIGH', 'CRITICAL')) AS escalated,\n",
+        "  coalesce(sum(CASE WHEN recommended_action = 'RELEASE' THEN is_fraud * amount END), 0) AS released_fraud_llm,\n",
+        "  coalesce(sum(CASE WHEN rk <= k THEN is_fraud * amount END), 0) AS released_fraud_score,\n",
+        "  count_if(recommended_action = 'RELEASE') / count(*) AS released_share,\n",
+        "  count_if(size(ungrounded_evidence) > 0) / count(*) AS ungrounded_rate,\n",
+        "  count_if(error IS NOT NULL) / count(*) AS error_rate,\n",
+        "  count(*) AS triaged\n",
+        "FROM t\n"
+      ]
+    },
+    {
       "name": "kpi",
       "displayName": "Headline numbers",
       "queryLines": [
@@ -156,12 +254,12 @@
     },
     {
       "name": "disp_claims",
-      "displayName": "Disputes by claim type and language",
+      "displayName": "Disputes by claim type",
       "queryLines": [
-        "SELECT claim_type, language, count(*) AS messages\n",
+        "SELECT claim_type, count(*) AS messages\n",
         "FROM fraud_lakehouse.gold.dispute_extraction\n",
         "WHERE prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM fraud_lakehouse.gold.dispute_extraction)\n",
-        "GROUP BY 1, 2\n"
+        "GROUP BY 1\n"
       ]
     },
     {
@@ -195,9 +293,9 @@
             "name": "title",
             "multilineTextboxSpec": {
               "lines": [
-                "## Fraud AI Lakehouse\n",
+                "## Fraud detection \u00b7 out-of-time test window\n",
                 "\n",
-                "6.3M PaySim mobile-money transactions replayed hour by hour and scored inside a Lakeflow pipeline by the `@champion` LightGBM model. Precision, recall and fraud amount caught are measured on the **out-of-time test window** (Jan 26\u201331) only: precision = share of alerts that are fraud, recall = share of frauds flagged.\n"
+                "6.3M PaySim mobile-money transactions scored hour by hour inside a Lakeflow pipeline by the `@champion` LightGBM model. Every number below is on the **test window** (Jan 26\u201331), against the strongest simple rule: *the transaction moves the whole origin balance*. Expected cost = fraud value missed + $25 to review each alert. Trends run over validation and test (Jan 21\u201331).\n"
               ]
             }
           },
@@ -210,16 +308,20 @@
         },
         {
           "widget": {
-            "name": "kpi_tx",
+            "name": "kpi_cost",
             "queries": [
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "kpi",
+                  "datasetName": "cmp",
                   "fields": [
                     {
-                      "name": "transactions",
-                      "expression": "`transactions`"
+                      "name": "cost_model",
+                      "expression": "`cost_model`"
+                    },
+                    {
+                      "name": "cost_rule",
+                      "expression": "`cost_rule`"
                     }
                   ],
                   "disaggregated": true
@@ -231,10 +333,24 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "transactions",
-                  "displayName": "Transactions",
+                  "fieldName": "cost_model",
+                  "displayName": "Expected cost",
                   "format": {
-                    "type": "number-plain",
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "cost_rule",
+                  "displayName": "Full-balance rule",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
                     "abbreviation": "compact",
                     "decimalPlaces": {
                       "type": "max",
@@ -245,29 +361,35 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Transactions"
+                "title": "Expected cost",
+                "showDescription": true,
+                "description": "missed fraud + $25 per alert \u00b7 gray: the full-balance rule"
               }
             }
           },
           "position": {
             "x": 0,
             "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
           "widget": {
-            "name": "kpi_fraud",
+            "name": "kpi_caught",
             "queries": [
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "kpi",
+                  "datasetName": "cmp",
                   "fields": [
                     {
-                      "name": "fraud_cases",
-                      "expression": "`fraud_cases`"
+                      "name": "caught_model",
+                      "expression": "`caught_model`"
+                    },
+                    {
+                      "name": "caught_rule",
+                      "expression": "`caught_rule`"
                     }
                   ],
                   "disaggregated": true
@@ -279,11 +401,21 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "fraud_cases",
-                  "displayName": "Fraud cases",
+                  "fieldName": "caught_model",
+                  "displayName": "Fraud value caught",
                   "format": {
-                    "type": "number-plain",
-                    "abbreviation": "compact",
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "caught_rule",
+                  "displayName": "Full-balance rule",
+                  "format": {
+                    "type": "number-percent",
                     "decimalPlaces": {
                       "type": "max",
                       "places": 1
@@ -293,15 +425,17 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Fraud cases"
+                "title": "Fraud value caught",
+                "showDescription": true,
+                "description": "share of fraud dollars flagged \u00b7 gray: the full-balance rule"
               }
             }
           },
           "position": {
-            "x": 1,
+            "x": 2,
             "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -311,8 +445,196 @@
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "kpi",
+                  "datasetName": "cmp",
                   "fields": [
+                    {
+                      "name": "alerts_model",
+                      "expression": "`alerts_model`"
+                    },
+                    {
+                      "name": "alerts_rule",
+                      "expression": "`alerts_rule`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "alerts_model",
+                  "displayName": "Alerts raised",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 0
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "alerts_rule",
+                  "displayName": "Full-balance rule",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Alerts raised",
+                "showDescription": true,
+                "description": "the price of catching more value \u00b7 gray: the full-balance rule"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "spark_cost",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cmp_daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
+                    {
+                      "name": "cost",
+                      "expression": "`cost`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "day",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
+                },
+                "y": {
+                  "fieldName": "cost",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": false
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "spark_caught",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cmp_daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
+                    {
+                      "name": "value_caught",
+                      "expression": "`value_caught`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "day",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
+                },
+                "y": {
+                  "fieldName": "value_caught",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": false
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 5,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "spark_alerts",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cmp_daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
                     {
                       "name": "alerts",
                       "expression": "`alerts`"
@@ -323,229 +645,113 @@
               }
             ],
             "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "alerts",
-                  "displayName": "Model alerts",
-                  "format": {
-                    "type": "number-plain",
-                    "abbreviation": "compact",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Model alerts"
-              }
-            }
-          },
-          "position": {
-            "x": 2,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "kpi_precision",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "kpi",
-                  "fields": [
-                    {
-                      "name": "test_precision",
-                      "expression": "`test_precision`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "test_precision",
-                  "displayName": "Precision (test)",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Precision (test)"
-              }
-            }
-          },
-          "position": {
-            "x": 3,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "kpi_recall",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "kpi",
-                  "fields": [
-                    {
-                      "name": "test_recall",
-                      "expression": "`test_recall`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "test_recall",
-                  "displayName": "Recall (test)",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Recall (test)"
-              }
-            }
-          },
-          "position": {
-            "x": 4,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "kpi_amount",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "kpi",
-                  "fields": [
-                    {
-                      "name": "test_fraud_amount_caught",
-                      "expression": "`test_fraud_amount_caught`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "test_fraud_amount_caught",
-                  "displayName": "Fraud amount caught (test)",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Fraud amount caught (test)"
-              }
-            }
-          },
-          "position": {
-            "x": 5,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "daily_fraud",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "daily",
-                  "fields": [
-                    {
-                      "name": "day",
-                      "expression": "`day`"
-                    },
-                    {
-                      "name": "fraud_cases",
-                      "expression": "`fraud_cases`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
               "version": 3,
-              "widgetType": "bar",
+              "widgetType": "line",
               "encodings": {
                 "x": {
                   "fieldName": "day",
                   "scale": {
                     "type": "temporal"
                   },
-                  "displayName": "Day"
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
                 },
                 "y": {
-                  "fieldName": "fraud_cases",
+                  "fieldName": "alerts",
                   "scale": {
                     "type": "quantitative"
                   },
-                  "displayName": "Fraud cases"
+                  "axis": {
+                    "hideLabels": true,
+                    "hideTitle": true
+                  }
                 }
               },
               "frame": {
+                "showTitle": false
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "scorecard",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "scorecard",
+                  "fields": [
+                    {
+                      "name": "metric",
+                      "expression": "`metric`"
+                    },
+                    {
+                      "name": "model_test",
+                      "expression": "`model_test`"
+                    },
+                    {
+                      "name": "rule_test",
+                      "expression": "`rule_test`"
+                    },
+                    {
+                      "name": "model_validation",
+                      "expression": "`model_validation`"
+                    },
+                    {
+                      "name": "rule_validation",
+                      "expression": "`rule_validation`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "metric",
+                    "displayName": "Metric"
+                  },
+                  {
+                    "fieldName": "model_test",
+                    "displayName": "Model \u00b7 test"
+                  },
+                  {
+                    "fieldName": "rule_test",
+                    "displayName": "Rule \u00b7 test"
+                  },
+                  {
+                    "fieldName": "model_validation",
+                    "displayName": "Model \u00b7 validation"
+                  },
+                  {
+                    "fieldName": "rule_validation",
+                    "displayName": "Rule \u00b7 validation"
+                  }
+                ]
+              },
+              "frame": {
                 "showTitle": true,
-                "title": "Fraud cases per day",
-                "showDescription": true,
-                "description": "about 250 frauds a day all month, while legit volume drops from ~400K to ~20K a day after Jan 17"
+                "title": "Model vs full-balance rule, both windows"
               }
             }
           },
           "position": {
             "x": 0,
-            "y": 4,
-            "width": 3,
+            "y": 7,
+            "width": 6,
             "height": 5
           }
         },
@@ -563,12 +769,12 @@
                       "expression": "`day`"
                     },
                     {
-                      "name": "fraud_cases",
-                      "expression": "`fraud_cases`"
-                    },
-                    {
                       "name": "fraud_caught",
                       "expression": "`fraud_caught`"
+                    },
+                    {
+                      "name": "fraud_cases",
+                      "expression": "`fraud_cases`"
                     }
                   ],
                   "disaggregated": true
@@ -592,27 +798,27 @@
                   },
                   "fields": [
                     {
-                      "fieldName": "fraud_cases",
-                      "displayName": "Fraud cases"
-                    },
-                    {
                       "fieldName": "fraud_caught",
                       "displayName": "Flagged by the model"
+                    },
+                    {
+                      "fieldName": "fraud_cases",
+                      "displayName": "Fraud cases"
                     }
                   ]
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Fraud cases vs. fraud flagged by the model",
+                "title": "Fraud cases vs fraud flagged by the model",
                 "showDescription": true,
-                "description": "the gap is the fraud the model misses; train Jan 1\u201321, validation Jan 21\u201325, test Jan 26\u201331"
+                "description": "the gap is the fraud the model misses \u00b7 train Jan 1\u201321, validation Jan 21\u201325, test Jan 26\u201331"
               }
             }
           },
           "position": {
-            "x": 3,
-            "y": 4,
+            "x": 0,
+            "y": 12,
             "width": 3,
             "height": 5
           }
@@ -668,8 +874,64 @@
             }
           },
           "position": {
+            "x": 3,
+            "y": 12,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "daily_fraud",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    },
+                    {
+                      "name": "fraud_cases",
+                      "expression": "`fraud_cases`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "day",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "fraud_cases",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Fraud cases"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud cases per day",
+                "showDescription": true,
+                "description": "about 250 frauds a day all month, while legit volume drops from ~400K to ~20K a day after Jan 17"
+              }
+            }
+          },
+          "position": {
             "x": 0,
-            "y": 9,
+            "y": 17,
             "width": 3,
             "height": 5
           }
@@ -735,7 +997,7 @@
           },
           "position": {
             "x": 3,
-            "y": 9,
+            "y": 17,
             "width": 3,
             "height": 5
           }
@@ -754,7 +1016,7 @@
               "lines": [
                 "## LLM triage of model alerts\n",
                 "\n",
-                "`ai_query` with a JSON-schema answer (risk level, pattern, action, explanation, evidence) for every alert of the out-of-time test window. The LLM sees what the model saw plus its SHAP reasons, never the balances or the label. `Ungrounded` = an answer citing a field that is not in its context.\n"
+                "`ai_query` with a JSON-schema answer (risk level, pattern, action, explanation, evidence) for every alert of the test window. The LLM sees what the model saw plus its SHAP reasons, never the balances or the label. Gray numbers are the model alone, without the LLM.\n"
               ]
             }
           },
@@ -767,16 +1029,20 @@
         },
         {
           "widget": {
-            "name": "llm_triaged",
+            "name": "llm_escalated",
             "queries": [
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "llm_kpi",
+                  "datasetName": "llm_cmp",
                   "fields": [
                     {
-                      "name": "triaged",
-                      "expression": "`triaged`"
+                      "name": "escalated_fraud_share",
+                      "expression": "`escalated_fraud_share`"
+                    },
+                    {
+                      "name": "alert_fraud_share",
+                      "expression": "`alert_fraud_share`"
                     }
                   ],
                   "disaggregated": true
@@ -788,10 +1054,88 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "triaged",
-                  "displayName": "Alerts triaged",
+                  "fieldName": "escalated_fraud_share",
+                  "displayName": "Fraud share in HIGH + CRITICAL",
                   "format": {
-                    "type": "number-plain",
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "alert_fraud_share",
+                  "displayName": "All model alerts",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Fraud share in HIGH + CRITICAL",
+                "showDescription": true,
+                "description": "alerts the LLM escalates \u00b7 gray: all model alerts"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "llm_released",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "llm_cmp",
+                  "fields": [
+                    {
+                      "name": "released_fraud_llm",
+                      "expression": "`released_fraud_llm`"
+                    },
+                    {
+                      "name": "released_fraud_score",
+                      "expression": "`released_fraud_score`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "released_fraud_llm",
+                  "displayName": "Fraud value in released alerts",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "released_fraud_score",
+                  "displayName": "Same number, lowest score",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
                     "abbreviation": "compact",
                     "decimalPlaces": {
                       "type": "max",
@@ -802,109 +1146,17 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Alerts triaged"
-              }
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "llm_precision",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "llm_kpi",
-                  "fields": [
-                    {
-                      "name": "escalation_precision",
-                      "expression": "`escalation_precision`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "escalation_precision",
-                  "displayName": "Fraud share in HIGH+",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Fraud share in HIGH+"
-              }
-            }
-          },
-          "position": {
-            "x": 1,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "llm_released",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "llm_kpi",
-                  "fields": [
-                    {
-                      "name": "released_share",
-                      "expression": "`released_share`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "released_share",
-                  "displayName": "Alerts released",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Alerts released"
+                "title": "Fraud value in released alerts",
+                "showDescription": true,
+                "description": "16% of alerts released \u00b7 gray: same number by lowest score"
               }
             }
           },
           "position": {
             "x": 2,
             "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -914,11 +1166,15 @@
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "llm_kpi",
+                  "datasetName": "llm_cmp",
                   "fields": [
                     {
                       "name": "ungrounded_rate",
                       "expression": "`ungrounded_rate`"
+                    },
+                    {
+                      "name": "error_rate",
+                      "expression": "`error_rate`"
                     }
                   ],
                   "disaggregated": true
@@ -939,44 +1195,8 @@
                       "places": 1
                     }
                   }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Ungrounded answers"
-              }
-            }
-          },
-          "position": {
-            "x": 3,
-            "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "llm_errors",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "llm_kpi",
-                  "fields": [
-                    {
-                      "name": "error_rate",
-                      "expression": "`error_rate`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
+                },
+                "target": {
                   "fieldName": "error_rate",
                   "displayName": "Failed calls",
                   "format": {
@@ -990,58 +1210,17 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Failed calls"
+                "title": "Ungrounded answers",
+                "showDescription": true,
+                "description": "answers citing a field not in their context \u00b7 gray: failed calls"
               }
             }
           },
           "position": {
             "x": 4,
             "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "llm_prompt",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "llm_kpi",
-                  "fields": [
-                    {
-                      "name": "prompt_version",
-                      "expression": "`prompt_version`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "prompt_version",
-                  "displayName": "Prompt version",
-                  "format": {
-                    "type": "string"
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Prompt version"
-              }
-            }
-          },
-          "position": {
-            "x": 5,
-            "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -1105,7 +1284,7 @@
           },
           "position": {
             "x": 0,
-            "y": 4,
+            "y": 5,
             "width": 3,
             "height": 5
           }
@@ -1149,19 +1328,36 @@
                     "type": "categorical"
                   },
                   "displayName": "Release policy"
+                },
+                "color": {
+                  "fieldName": "policy",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "Released by the LLM",
+                        "color": "#416DC4"
+                      },
+                      {
+                        "value": "Same number, lowest scores",
+                        "color": "#8A94A3"
+                      }
+                    ]
+                  },
+                  "displayName": "Release policy"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Releasing the same number of alerts: LLM vs lowest model score",
+                "title": "Fraud let through when releasing the same number of alerts",
                 "showDescription": true,
-                "description": "releasing the alerts the LLM picks vs. the same number with the lowest model score"
+                "description": "the alerts the LLM picks vs the same number with the lowest model score"
               }
             }
           },
           "position": {
             "x": 3,
-            "y": 4,
+            "y": 5,
             "width": 3,
             "height": 5
           }
@@ -1259,9 +1455,9 @@
           },
           "position": {
             "x": 0,
-            "y": 9,
+            "y": 10,
             "width": 6,
-            "height": 4
+            "height": 5
           }
         }
       ],
@@ -1278,7 +1474,7 @@
               "lines": [
                 "## Customer disputes\n",
                 "\n",
-                "Free-text messages in English, Spanish, French and German. `ai_query` extracts the claim, the amount (copied verbatim, converted by a tested parser), the date, the language and a summary; SQL matches each dispute to a transaction. Fraud reports on transactions the model did **not** alert on go to an investigation queue: customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are.\n"
+                "Free-text messages in English, Spanish, French and German. `ai_query` extracts the claim, the amount (copied verbatim, converted by a tested parser), the date and the language; SQL matches each dispute to a transaction. Fraud reports on transactions the model did **not** alert on go to an investigation queue: customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are.\n"
               ]
             }
           },
@@ -1286,54 +1482,6 @@
             "x": 0,
             "y": 0,
             "width": 6,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "disp_messages",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "disp_kpi",
-                  "fields": [
-                    {
-                      "name": "messages",
-                      "expression": "`messages`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "messages",
-                  "displayName": "Messages",
-                  "format": {
-                    "type": "number-plain",
-                    "abbreviation": "compact",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Messages"
-              }
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 2,
-            "width": 1,
             "height": 2
           }
         },
@@ -1349,6 +1497,10 @@
                     {
                       "name": "disputes",
                       "expression": "`disputes`"
+                    },
+                    {
+                      "name": "messages",
+                      "expression": "`messages`"
                     }
                   ],
                   "disaggregated": true
@@ -1361,28 +1513,42 @@
               "encodings": {
                 "value": {
                   "fieldName": "disputes",
-                  "displayName": "Disputes",
+                  "displayName": "Disputes extracted",
                   "format": {
                     "type": "number-plain",
-                    "abbreviation": "compact",
+                    "abbreviation": "none",
                     "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
+                      "type": "exact",
+                      "places": 0
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "messages",
+                  "displayName": "Messages",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 0
                     }
                   }
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Disputes"
+                "title": "Disputes extracted",
+                "showDescription": true,
+                "description": "gray: messages received"
               }
             }
           },
           "position": {
-            "x": 1,
+            "x": 0,
             "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -1421,63 +1587,17 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Matched to a transaction"
+                "title": "Matched to a transaction",
+                "showDescription": true,
+                "description": "by customer, date and amount"
               }
             }
           },
           "position": {
             "x": 2,
             "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "disp_reports",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "disp_kpi",
-                  "fields": [
-                    {
-                      "name": "fraud_reports",
-                      "expression": "`fraud_reports`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "fraud_reports",
-                  "displayName": "Fraud reports",
-                  "format": {
-                    "type": "number-plain",
-                    "abbreviation": "compact",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Fraud reports"
-              }
-            }
-          },
-          "position": {
-            "x": 3,
-            "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -1492,6 +1612,10 @@
                     {
                       "name": "reports_model_missed",
                       "expression": "`reports_model_missed`"
+                    },
+                    {
+                      "name": "fraud_reports",
+                      "expression": "`fraud_reports`"
                     }
                   ],
                   "disaggregated": true
@@ -1507,72 +1631,39 @@
                   "displayName": "Reports the model missed",
                   "format": {
                     "type": "number-plain",
-                    "abbreviation": "compact",
+                    "abbreviation": "none",
                     "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
+                      "type": "exact",
+                      "places": 0
+                    }
+                  }
+                },
+                "target": {
+                  "fieldName": "fraud_reports",
+                  "displayName": "Fraud reports",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 0
                     }
                   }
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Reports the model missed"
+                "title": "Reports the model missed",
+                "showDescription": true,
+                "description": "sent to the investigation queue \u00b7 gray: all fraud reports"
               }
             }
           },
           "position": {
             "x": 4,
             "y": 2,
-            "width": 1,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "disp_ungrounded",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "disp_kpi",
-                  "fields": [
-                    {
-                      "name": "ungrounded_rate",
-                      "expression": "`ungrounded_rate`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "counter",
-              "encodings": {
-                "value": {
-                  "fieldName": "ungrounded_rate",
-                  "displayName": "Ungrounded answers",
-                  "format": {
-                    "type": "number-percent",
-                    "decimalPlaces": {
-                      "type": "max",
-                      "places": 1
-                    }
-                  }
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Ungrounded answers"
-              }
-            }
-          },
-          "position": {
-            "x": 5,
-            "y": 2,
-            "width": 1,
-            "height": 2
+            "width": 2,
+            "height": 3
           }
         },
         {
@@ -1587,10 +1678,6 @@
                     {
                       "name": "claim_type",
                       "expression": "`claim_type`"
-                    },
-                    {
-                      "name": "language",
-                      "expression": "`language`"
                     },
                     {
                       "name": "messages",
@@ -1621,24 +1708,19 @@
                     }
                   },
                   "displayName": "Claim type (extracted)"
-                },
-                "color": {
-                  "fieldName": "language",
-                  "scale": {
-                    "type": "categorical"
-                  },
-                  "displayName": "Language"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "What customers write about, by language"
+                "title": "What customers write about",
+                "showDescription": true,
+                "description": "claim type extracted by the LLM, all four languages"
               }
             }
           },
           "position": {
             "x": 0,
-            "y": 4,
+            "y": 5,
             "width": 3,
             "height": 5
           }
@@ -1697,7 +1779,17 @@
                 "color": {
                   "fieldName": "prompt_version",
                   "scale": {
-                    "type": "categorical"
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "dispute-v3",
+                        "color": "#416DC4"
+                      },
+                      {
+                        "value": "dispute-v2",
+                        "color": "#8A94A3"
+                      }
+                    ]
                   },
                   "displayName": "Prompt"
                 }
@@ -1715,7 +1807,7 @@
           },
           "position": {
             "x": 3,
-            "y": 4,
+            "y": 5,
             "width": 3,
             "height": 5
           }
@@ -1723,5 +1815,36 @@
       ],
       "pageType": "PAGE_TYPE_CANVAS"
     }
-  ]
+  ],
+  "uiSettings": {
+    "theme": {
+      "widgetHeaderAlignment": "LEFT",
+      "canvasBackgroundColor": {
+        "light": "#F5F6F8",
+        "dark": "#101214"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#191C20"
+      },
+      "widgetBorderColor": {
+        "light": "#DFE3E8",
+        "dark": "#2B3037"
+      },
+      "fontColor": {
+        "light": "#20252C",
+        "dark": "#E8EAED"
+      },
+      "selectionColor": {
+        "light": "#416DC4",
+        "dark": "#648CEB"
+      },
+      "visualizationColors": [
+        "#416DC4",
+        "#8A94A3",
+        "#B33B49",
+        "#087B59"
+      ]
+    }
+  }
 }

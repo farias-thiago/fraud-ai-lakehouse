@@ -384,7 +384,10 @@ All 51 v2 failures cited the same field, which pointed to a data representation 
 problem. Each full run of about 2,500 alerts takes 2–3 minutes with no failed call; with v4 that is about
 725 input and 49 output tokens per alert.
 
-![LLM triage page of the dashboard](docs/screenshots/07-dashboard-llm.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/07-dashboard-llm-dark.png">
+  <img src="docs/screenshots/07-dashboard-llm.png" alt="LLM triage page of the dashboard">
+</picture>
 
 ---
 
@@ -443,7 +446,10 @@ to the right tool. A full run over 8,543 messages takes about 4–6 minutes with
   feeds an investigation queue, not the training set directly: retraining on raw reports would teach the model to
   believe friendly fraud
 
-![Disputes page of the dashboard](docs/screenshots/08-dashboard-disputes.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/08-dashboard-disputes-dark.png">
+  <img src="docs/screenshots/08-dashboard-disputes.png" alt="Disputes page of the dashboard">
+</picture>
 
 ---
 
@@ -536,11 +542,20 @@ An AI/BI dashboard deployed by the bundle (`dashboards/fraud_overview.lvdash.jso
 `dashboards/build_dashboard.py` so every query lives in code and can be tested on the warehouse first).
 Model metrics come from the out-of-time test window only; the training period would flatter them.
 
-![Fraud AI Lakehouse dashboard](docs/screenshots/04-dashboard.png)
+Each KPI card shows the model's number with a comparison in gray under it: the full-balance rule (the strongest
+simple alternative) on the overview, the model alone on the LLM page. One data color (blue) for the model, gray
+for what it is compared with, a light and a dark theme, and a daily trend over validation and test under each card.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/04-dashboard-dark.png">
+  <img src="docs/screenshots/04-dashboard.png" alt="Fraud AI Lakehouse dashboard">
+</picture>
 
 What it shows, all re-computed from `gold.scored_transactions`:
 
-- On the test window the model flags **93.5% of the fraud value** with 45.3% precision and 71% recall
+- On the test window the model flags **93.5% of the fraud value** with 45.3% precision and 71% recall; its
+  expected cost is $173.3M against $487.8M for the full-balance rule, which raises fewer alerts (1,542 vs 2,497)
+  but catches only 81.7% of the fraud value
 - Fraud keeps a steady pace of about 250 cases a day while legit volume drops from ~400K to ~20K a day after
   Jan 17, which is why the test window has a much higher fraud rate than training
 - Most alerts are driven by the amount compared with what the destination usually receives
