@@ -544,7 +544,8 @@ Model metrics come from the out-of-time test window only; the training period wo
 - **Risk Intelligence report** (`dashboards/report/build_report.py`): runs those queries on a SQL warehouse and
   writes one self-contained HTML file with inline SVG charts and a light and a dark theme. Each KPI shows the
   model's number, its change against the full-balance rule (the strongest simple alternative) and a daily trend
-  over validation and test. Teal is the model, gray what it is compared with, amber a warning; both themes pass
+  over validation and test. An Information & rules page defines every metric, the baseline, the windows
+  and the limits of the evaluation, with a search box. Teal is the model, gray what it is compared with, amber a warning; both themes pass
   a palette check for lightness, color-blind separation and contrast.
 - **AI/BI dashboard** deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
   `dashboards/build_dashboard.py`), for exploring the same numbers inside Databricks.

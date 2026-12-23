@@ -522,9 +522,118 @@ def disputes(d: dict) -> str:
     )
 
 
-def page(pid: str, crumb: str, title: str, sub: str, body: str) -> str:
+def guide(d: dict) -> str:
+    w = {r["win"]: r for r in d["windows"]}
+    test = window_label(w["test"]["first_day"], w["test"]["last_day"])
+    val = window_label(w["validation"]["first_day"], w["validation"]["last_day"])
+    steps = [
+        (
+            "01 / DETECT",
+            "LightGBM",
+            "Scores every PaySim transaction inside the pipeline and explains each alert with SHAP.",
+        ),
+        (
+            "02 / PRIORITIZE",
+            "LLM triage",
+            "Reads the model's features and SHAP reasons and recommends an action for each alert.",
+        ),
+        (
+            "03 / INVESTIGATE",
+            "Customer disputes",
+            "Extracts claims from free text in four languages and matches them to transactions in SQL.",
+        ),
+    ]
+    cards = "".join(
+        f'<div class="step"><small>{escape(k)}</small><b>{escape(t)}</b><span>{escape(x)}</span></div>'
+        for k, t, x in steps
+    )
+    terms = [
+        (
+            "Expected cost",
+            "Fraud value the model misses plus $25 for every alert an analyst reviews. It is a modeled evaluation "
+            "cost used to choose the threshold and compare policies, not realized savings.",
+        ),
+        (
+            "Fraud value caught",
+            "Share of the total fraud amount that was flagged. Different from recall, which counts fraud cases: "
+            "missing one large fraud costs more than missing many small ones.",
+        ),
+        (
+            "Recall and precision",
+            "Recall is the share of fraud cases flagged; precision is the share of alerts that are fraud. The rule "
+            "wins on both by count, yet the model catches more fraud value and costs less.",
+        ),
+        (
+            "Full-balance rule",
+            "The strongest simple baseline: flag a transfer or cash-out that moves the whole origin balance. PaySim "
+            "splits large frauds into 10M transfers that do not empty the account, which is what the rule misses.",
+        ),
+        (
+            "Threshold and alert budget",
+            "The score threshold is the lowest-cost point within an alert budget of 3% of scored transactions, chosen "
+            "on the validation window and then frozen for the test.",
+        ),
+        (
+            "Evaluation windows",
+            f"Train Jan 1–21, validation {val}, out-of-time test {test}. Model metrics use the test window only; "
+            "the daily charts on the overview cover the whole month, so their early days are in-sample for the model.",
+        ),
+        (
+            "Grounding and LLM recommendations",
+            "An answer is ungrounded when it cites a field that is not in its context. The LLM sees the model's "
+            "features and SHAP reasons, never the balances or the label. Its recommendations are not executed actions, "
+            "and zero ungrounded answers in this sample does not guarantee future runs.",
+        ),
+        (
+            "Released alerts",
+            "Alerts the LLM recommends releasing. The comparison releases the same number of alerts with the lowest "
+            "model scores, so both policies remove the same review workload.",
+        ),
+        (
+            "Soft vs hard data quality rules",
+            "The hard rule (positive amount) quarantines failing rows. Soft rules (balance consistency) only warn: "
+            "PaySim balances often do not add up, so a warning rate is not an incident rate.",
+        ),
+        (
+            "Disputes and investigation",
+            "The LLM copies the amount as written and a tested parser converts it; SQL matches each dispute by "
+            "customer, date and amount. Fraud reports on transactions the model did not flag go to investigation: "
+            "customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are.",
+        ),
+        (
+            "Colors",
+            "Teal is the model or the current prompt, gray what it is compared with, amber a warning. Arrows give the "
+            "direction of every change, so no meaning depends on color alone.",
+        ),
+        (
+            "Data and scope",
+            "PaySim is a public synthetic mobile-money dataset; disputes are synthetic with a known ground truth. This "
+            f"page is a snapshot of the warehouse on {d['generated']}, not live monitoring.",
+        ),
+    ]
+    items = "".join(
+        f"<details open><summary>{escape(t)}</summary><p>{escape(x)}</p></details>" for t, x in terms
+    )
+    body = (
+        f'<article class="panel"><h3>Solution at a glance</h3><div class="steps">{cards}</div></article>'
+        '<article class="panel"><h3>Metric reference</h3>'
+        '<input id="search" type="search" placeholder="Search definitions..." aria-label="Search definitions">'
+        f'<div id="terms">{items}</div><p id="noterm" hidden>No definition matches.</p></article>'
+    )
+    return page(
+        "guide",
+        "Information & rules",
+        "Information & rules",
+        "How the evaluation works, what each metric means and where its limits are.",
+        body,
+        eyebrow="KNOWLEDGE / METHODOLOGY",
+    )
+
+
+def page(pid: str, crumb: str, title: str, sub: str, body: str, eyebrow: str | None = None) -> str:
     return (
-        f'<section id="{pid}" class="page"><header><div class="eyebrow">RISK INTELLIGENCE / {crumb.upper()}</div>'
+        f'<section id="{pid}" class="page"><header>'
+        f'<div class="eyebrow">{eyebrow or "RISK INTELLIGENCE / " + crumb.upper()}</div>'
         f"<h1>{escape(title)}</h1><p>{escape(sub)}</p></header>{body}</section>"
     )
 
@@ -560,8 +669,15 @@ h3{font-size:18px;margin:0 0 4px;letter-spacing:-.3px}
 .tablewrap{overflow:auto;margin-top:20px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}
 th,td{padding:13px 12px;text-align:right;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;background:var(--bg)}th:first-child,td:first-child{text-align:left}
 footer{color:var(--muted);font-size:12px;margin-top:24px}.page[hidden]{display:none}
-@media(max-width:1000px){aside{width:190px}main{margin-left:190px;padding:24px}.grid{grid-template-columns:1fr}.kpi{padding:16px}}
-@media(max-width:720px){aside{position:static;width:auto;padding:14px}.brand{margin:0}.brand small{display:none}nav{display:flex;overflow:auto}nav button{white-space:nowrap}.bottom{display:none}main{margin:0;padding:16px}.kpis{grid-template-columns:1fr}.top{margin-bottom:16px}h1{font-size:28px}}"""
+.navlabel{font-size:10.5px;letter-spacing:2px;color:var(--muted);font-weight:700;margin:14px 10px 2px}
+.badge{border:1px solid var(--border);border-radius:5px;padding:3px 8px;font-size:10.5px;letter-spacing:1.5px;font-weight:700;color:var(--text);margin-right:10px}
+.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:18px}
+.step{border:1px solid var(--border);border-radius:8px;padding:14px 16px;display:grid;gap:4px}.step b{font-size:15px}.step span{color:var(--muted);font-size:13px}
+#search{width:100%;margin:18px 0 8px;padding:11px 12px;border:1px solid var(--border);border-radius:7px;background:var(--bg);color:var(--text);font:inherit;font-size:14px}
+details{border-bottom:1px solid var(--border);padding:14px 0}details p{margin-top:8px;font-size:13.5px}
+summary{cursor:pointer;font-weight:650;font-size:14px}summary::marker{color:var(--accent)}
+@media(max-width:1000px){aside{width:190px}main{margin-left:190px;padding:24px}.grid,.steps{grid-template-columns:1fr}.kpi{padding:16px}}
+@media(max-width:720px){aside{position:static;width:auto;padding:14px}.brand{margin:0}.brand small{display:none}nav{display:flex;overflow:auto}nav button{white-space:nowrap}.bottom,.navlabel{display:none}main{margin:0;padding:16px}.kpis{grid-template-columns:1fr}.top{margin-bottom:16px}h1{font-size:28px}}"""
 
 JS = """const buttons=[...document.querySelectorAll("[data-page]")];
 function show(id){document.querySelectorAll(".page").forEach(p=>p.hidden=p.id!==id);buttons.forEach(b=>{b.classList.toggle("active",b.dataset.page===id);b.setAttribute("aria-current",b.dataset.page===id?"page":"false")});}
@@ -570,17 +686,28 @@ const q=new URLSearchParams(location.search);show(q.get("page")||"overview");
 const t=document.querySelector("#theme");
 function label(){t.textContent=document.body.classList.contains("light")?"☾  Dark mode":"☼  Light mode"}
 if(q.get("theme")==="light")document.body.classList.add("light");label();
-t.onclick=()=>{document.body.classList.toggle("light");label()};"""
+t.onclick=()=>{document.body.classList.toggle("light");label()};
+const s=document.querySelector("#search");
+s.oninput=()=>{const v=s.value.trim().toLowerCase();let n=0;
+document.querySelectorAll("#terms details").forEach(e=>{const hit=e.textContent.toLowerCase().includes(v);e.hidden=!hit;n+=hit});
+document.querySelector("#noterm").hidden=n>0};"""
 
 
 def render(d: dict, generated: str) -> str:
-    nav = "".join(
-        f'<button data-page="{p}">{icon} &nbsp; {label}</button>'
-        for p, icon, label in [
-            ("overview", "◫", "Fraud detection"),
-            ("triage", "◇", "LLM triage"),
-            ("disputes", "▤", "Customer disputes"),
-        ]
+    def buttons(items):
+        return "".join(f'<button data-page="{p}">{icon} &nbsp; {label}</button>' for p, icon, label in items)
+
+    nav = (
+        '<div class="navlabel">ANALYTICS</div>'
+        + buttons(
+            [
+                ("overview", "◫", "Fraud detection"),
+                ("triage", "◇", "LLM triage"),
+                ("disputes", "▤", "Customer disputes"),
+            ]
+        )
+        + '<div class="navlabel">KNOWLEDGE</div>'
+        + buttons([("guide", "ⓘ", "Information & rules")])
     )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -589,8 +716,9 @@ def render(d: dict, generated: str) -> str:
         '<aside><div class="brand">◈ &nbsp;Fraud AI<br>Lakehouse<small>RISK INTELLIGENCE</small></div>'
         f'<nav>{nav}</nav><div class="bottom"><small>Databricks · Unity Catalog<br>Snapshot of {generated}</small>'
         "</div></aside><main>"
-        '<div class="top"><span><b>●</b> &nbsp; Model evaluation / Snapshot</span><button id="theme"></button></div>'
-        f"{overview(d)}{triage(d)}{disputes(d)}"
+        f'<div class="top"><span><span class="badge">EVALUATION SNAPSHOT</span>{generated} · Not live monitoring</span>'
+        '<button id="theme"></button></div>'
+        f"{overview(d)}{triage(d)}{disputes(d)}{guide(d | {'generated': generated})}"
         "<footer>Generated by dashboards/report/build_report.py from the same SQL as the AI/BI dashboard "
         f"(dashboards/queries.py), run on the warehouse on {generated}. Model metrics use the out-of-time test "
         "window only.</footer>"
