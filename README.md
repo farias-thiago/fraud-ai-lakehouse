@@ -21,7 +21,7 @@ triaged by an LLM that returns structured, auditable decisions.
 | **Disputes** | 8,543 messages in 4 languages turned into structured claims; amounts 99.99% correct, 100% matched to the right transaction |
 | **Evaluation** | every prompt change scored on a frozen sample; the gate blocked an older prompt and promoted v4 |
 | **Governance** | 33 columns classified in Unity Catalog, 12 masked; nothing personal is sent to the triage LLM |
-| **Engineering** | Asset Bundles with 5 jobs, dashboard and Genie as code; 167 unit tests in CI |
+| **Engineering** | Asset Bundles with 5 jobs, dashboard and Genie as code; 178 unit tests in CI |
 
 Everything here was measured on the data and checked against an independent query or a ground truth; the
 findings that did not go as planned are written down too (a simulator artifact, a miscalibrated LLM judge,
