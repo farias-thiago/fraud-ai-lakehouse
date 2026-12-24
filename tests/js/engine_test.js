@@ -37,3 +37,18 @@ assert.strictEqual(core.fmt.rel(173259950.77, 487753850.13), "↓ 64.5%");
 assert.strictEqual(core.fmt.pts(0.9348, 0.8165), "↑ 11.8 pp");
 assert.strictEqual(core.fmt.pct(0), "0%");
 console.log("ok");
+// an override with null removes a filter, like DAX REMOVEFILTERS
+{
+  const st2 = core.defaults(page);
+  st2.band = new Set([6]);
+  const g = core.getter(data, page, st2, { id: "kpi" });
+  assert.strictEqual(n(g("tx", { win: null })), 22);
+  assert.strictEqual(n(g("tx", { win: null, band: null })), 122);
+}
+console.log("ok (null override)");
+// dictionary-encoded text columns decode to their values
+{
+  const ds = { cols: ["country", "n"], dicts: { country: ["Germany", "Online"] }, rows: [[1, 3], [0, 2]] };
+  assert.deepStrictEqual(core.rows(ds), [{ country: "Online", n: 3 }, { country: "Germany", n: 2 }]);
+}
+console.log("ok (dicts)");

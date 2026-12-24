@@ -110,9 +110,11 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
   function rows(ds) {
     if (ds._rows) return ds._rows;
     const n = ds.cols.length;
+    // text columns may come dictionary-encoded (an index into ds.dicts[col]) to keep the page small
+    const dicts = ds.cols.map((c) => (ds.dicts && ds.dicts[c]) || null);
     ds._rows = ds.rows.map((r) => {
       const o = {};
-      for (let i = 0; i < n; i++) o[ds.cols[i]] = r[i];
+      for (let i = 0; i < n; i++) o[ds.cols[i]] = dicts[i] ? dicts[i][r[i]] : r[i];
       return o;
     });
     return ds._rows;
@@ -154,13 +156,15 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
    * scope applies only to the visuals listed in it. `override` replaces a filter's value (e.g. another window). */
   function filtered(data, page, state, dataset, visual, override) {
     const ignore = new Set([...(visual.ignore || []), visual.cross].filter(Boolean));
-    // an override always applies (a visual that ignores the window filter can still ask for one window);
-    // otherwise a filter applies when it is active, not ignored by the visual and in scope for it
+    // an override always wins: a value replaces the filter (a visual that ignores the window filter can still
+    // ask for one window), null removes it (like DAX REMOVEFILTERS); otherwise a filter applies when it is
+    // active, not ignored by the visual and in scope for it
     const active = (page.filters || []).filter(
       (f) =>
         f.datasets.includes(dataset) &&
-        ((override && f.id in override) ||
-          (!ignore.has(f.id) && (!f.scope || f.scope.includes(visual.id)) && isActive(f, state[f.id])))
+        (override && f.id in override
+          ? override[f.id] !== null
+          : !ignore.has(f.id) && (!f.scope || f.scope.includes(visual.id)) && isActive(f, state[f.id]))
     );
     const all = rows(data.datasets[dataset]);
     if (!active.length) return all;
@@ -175,7 +179,9 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
   }
 
   function getter(data, page, state, visual) {
-    return (dataset, override) => filtered(data, page, state, dataset, visual, override);
+    const get = (dataset, override) => filtered(data, page, state, dataset, visual, override);
+    get.state = state; // KPIs that compare periods need the selected values (e.g. the year for YoY)
+    return get;
   }
 
   // ── formatting ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -185,7 +191,7 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
       const a = Math.abs(v);
       if (a >= 1e9) return `$${(v / 1e9).toFixed(1)}B`;
       if (a >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
-      if (a >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+      if (a >= 1e3) return `$${(v / 1e3).toFixed(a < 1e4 ? 2 : 1)}K`; // $1.99K, $15.7K
       return `$${v.toFixed(0)}`;
     },
     pct(v, d = 1) {
@@ -213,7 +219,15 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
     },
   };
 
-  const core = { rows, sum, count, ratio, groupBy, defaults, filtered, getter, fmt };
+  function spark(vals) {
+    const v = vals.filter((x) => x != null);
+    if (v.length < 2) return "";
+    const lo = Math.min(...v), hi = Math.max(...v), span = hi - lo || 1;
+    const pts = v.map((x, i) => `${((i * 260) / (v.length - 1)).toFixed(1)},${(4 + ((hi - x) / span) * 44).toFixed(1)}`).join(" ");
+    return `<svg class="spark" viewBox="0 0 260 52" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2.5" vector-effect="non-scaling-stroke"/></svg>`;
+  }
+
+  const core = { rows, sum, count, ratio, groupBy, defaults, filtered, getter, fmt, spark };
 
   // ── UI ──────────────────────────────────────────────────────────────────────────────────────────────────────
   function mount(DATA, SPEC) {
@@ -291,16 +305,10 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
     }
 
     function kpiHtml(k, r) {
-      const spark = r.spark && r.spark.length > 1 ? sparkSvg(r.spark) : "";
+      if (r.html) return r.html; // a report can draw its own card
+      const spark = r.spark && r.spark.length > 1 ? core.spark(r.spark) : "";
       return `<span>${k.title}</span><strong>${r.value}</strong><div class="delta ${r.tone || ""}">${r.delta || ""}</div>
         <small>${r.note || ""}</small>${spark}${spark ? `<small>${k.sparkLabel || "daily"}</small>` : ""}`;
-    }
-
-    function sparkSvg(vals) {
-      const v = vals.filter((x) => x != null);
-      const lo = Math.min(...v), hi = Math.max(...v), span = hi - lo || 1;
-      const pts = v.map((x, i) => `${((i * 260) / (v.length - 1)).toFixed(1)},${(4 + ((hi - x) / span) * 44).toFixed(1)}`).join(" ");
-      return `<svg class="spark" viewBox="0 0 260 52" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2.5" vector-effect="non-scaling-stroke"/></svg>`;
     }
 
     function chartOption(pageId, c, get) {
@@ -320,7 +328,7 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
         data: cats.map((x) => (catLabel ? catLabel(x) : x)),
         // few categories: show every label (wrapping long ones); many (days): let ECharts thin them out
         axisLabel: cats.length <= 12
-          ? { color: text, fontSize: 11, interval: 0, width: horizontal ? 170 : Math.max(60, 520 / Math.max(cats.length, 1)), overflow: "break" }
+          ? { color: text, fontSize: 11, interval: 0, width: horizontal ? 176 : Math.max(60, 520 / Math.max(cats.length, 1)), overflow: horizontal ? "truncate" : "break" }
           : { color: text, fontSize: 11, interval: "auto", hideOverlap: true },
         axisLine: { lineStyle: { color: line } },
         axisTick: { show: false },
@@ -335,6 +343,7 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
       const series = built.series.map((s) => ({
         name: s.name,
         type: c.kind === "line" ? "line" : "bar",
+        stack: built.stack ? "total" : undefined,
         smooth: false,
         showSymbol: c.kind === "line" && cats.length < 40,
         symbolSize: 6,
@@ -355,7 +364,11 @@ var yo={},mo={};var xo,_o=function(){function t(t,e,n){var i=this;this._sleepAft
       }));
       return {
         animationDuration: 250,
-        grid: { left: horizontal ? 8 : 52, right: horizontal ? 70 : 16, top: built.series.length > 1 ? 34 : 14, bottom: 26, containLabel: horizontal },
+        // ECharts 6 no longer reserves room for axis labels: leave space for the longest category name
+        grid: {
+          left: horizontal ? Math.min(190, 14 + 6.6 * Math.max(...cats.map((x) => String(catLabel ? catLabel(x) : x).length), 4)) : 56,
+          right: horizontal ? 70 : 16, top: built.series.length > 1 ? 34 : 14, bottom: 26,
+        },
         legend: built.series.length > 1 ? { top: 0, right: 0, textStyle: { color: text, fontSize: 11 }, itemWidth: 12, itemHeight: 8 } : undefined,
         tooltip: {
           trigger: "axis",
