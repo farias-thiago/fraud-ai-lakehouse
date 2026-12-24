@@ -11,7 +11,7 @@ An end-to-end fraud detection platform on Databricks, built on 6.3 million publi
 medallion lakehouse, gets scored by a machine learning model **inside the pipeline**, and the riskiest alerts are
 triaged by an LLM that returns structured, auditable decisions.
 
-**[Open the Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)**: results, LLM triage, disputes and a metric guide, in a light
+**[Open the Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)**: interactive filters and cross-filtering over results, LLM triage and disputes, in a light
 and a dark theme.
 
 ### At a glance
@@ -24,7 +24,7 @@ and a dark theme.
 | **Disputes** | 8,543 messages in 4 languages turned into structured claims; amounts 99.99% correct, 100% matched to the right transaction |
 | **Evaluation** | every prompt change scored on a frozen sample; the gate blocked an older prompt and promoted v4 |
 | **Governance** | 33 columns classified in Unity Catalog, 12 masked; nothing personal is sent to the triage LLM |
-| **Engineering** | Asset Bundles with 5 jobs, dashboard and Genie as code; 178 unit tests in CI |
+| **Engineering** | Asset Bundles with 5 jobs, dashboard and Genie as code; 176 unit tests in CI |
 
 Everything here was measured on the data and checked against an independent query or a ground truth; the
 findings that did not go as planned are written down too (a simulator artifact, a miscalibrated LLM judge,
@@ -544,12 +544,16 @@ and a dispute message reads `[redacted: 112 chars]`, while claim type, extracted
 Two views over the same SQL, kept in one place (`dashboards/queries.py`) so it can be tested on the warehouse first.
 Model metrics come from the out-of-time test window only; the training period would flatter them.
 
-- **[Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)** (`dashboards/report/build_report.py`): runs those queries on a SQL warehouse and
-  writes one self-contained HTML file with inline SVG charts and a light and a dark theme. Each KPI shows the
-  model's number, its change against the full-balance rule (the strongest simple alternative) and a daily trend
-  over validation and test. An Information & rules page defines every metric, the baseline, the windows
-  and the limits of the evaluation, with a search box. Teal is the model, gray what it is compared with, amber a warning; both themes pass
-  a palette check for lightness, color-blind separation and contrast.
+- **[Risk Intelligence report](https://thiagofarias.dev/reports/fraud-risk-intelligence.html)** (`dashboards/report/build_report.py`):
+  an interactive, self-contained HTML page. It carries small datasets from the warehouse (a 1,798-row cube that
+  covers all 6.36M transactions, one row per triaged alert, one row per customer message) and recomputes every KPI
+  and chart in the browser: filter bars on each page (dates, window, type, amount, SHAP reason; prompt, risk,
+  action; language, claim, match status), Power BI-style cross-filtering when you click a bar or a point, and
+  tooltips (Apache ECharts, embedded). Before the page is written, its own JavaScript runs in Node on the default
+  filters and must reproduce the SQL numbers of the AI/BI dashboard on all nine KPIs, or the build stops. Each
+  page says in a highlighted box what the AI does inside the pipeline, and an Information & rules page defines
+  every metric with a search box. Teal is the model, gray what it is compared with, amber a warning; both themes
+  pass a palette check for lightness, color-blind separation and contrast.
 - **AI/BI dashboard** deployed by the bundle (`dashboards/fraud_overview.lvdash.json`, generated from
   `dashboards/build_dashboard.py`), for exploring the same numbers inside Databricks.
 

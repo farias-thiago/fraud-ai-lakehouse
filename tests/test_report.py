@@ -1,6 +1,8 @@
 """Formatting helpers of the static Risk Intelligence report (dashboards/report/build_report.py)."""
 
 import importlib.util
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -37,17 +39,28 @@ def test_window_label():
     assert report.window_label("2025-01-30", "2025-02-02") == "Jan 30 – Feb 2"
 
 
-def test_sparkline_stays_inside_its_box():
-    pts = [tuple(map(float, p.split(","))) for p in report.spark_points([3, 9, 1, 5]).split()]
-    assert pts[0][0] == 0 and pts[-1][0] == pytest.approx(260)
-    assert min(y for _, y in pts) == pytest.approx(4) and max(y for _, y in pts) == pytest.approx(48)
+def test_close_tolerates_float_noise_only():
+    assert report.close(173259950.77, 173259950.77000001)
+    assert not report.close(173259950.77, 173259951.77)
+    assert report.close(None, None) and not report.close(None, 0.0)
 
 
-def test_flat_sparkline_does_not_divide_by_zero():
-    assert len(report.spark_points([2, 2, 2]).split()) == 3
+def test_mismatches_name_the_kpi_that_differs():
+    actual = {"k_cost": {"model": 1.0, "rule": 2.0}}
+    assert report.mismatches(actual, {"k_cost": {"model": 1.0, "rule": 2.0}}) == []
+    assert report.mismatches(actual, {"k_cost": {"model": 1.5, "rule": 2.0}}) == [
+        "k_cost.model: page 1.0 vs SQL 1.5"
+    ]
 
 
-@pytest.mark.parametrize("top", [7, 320, 24_854, 1_000])
-def test_ticks_cover_the_maximum(top):
-    ticks = report.nice_ticks(top)
-    assert ticks[0] == 0 and ticks[-1] >= top
+def test_columnar_round_trip():
+    rows = [{"day": "2025-01-26", "n": 3}, {"day": "2025-01-27", "n": 4}]
+    assert report.columnar(rows) == {"cols": ["day", "n"], "rows": [["2025-01-26", 3], ["2025-01-27", 4]]}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_engine_core_rules():
+    engine = _PATH.with_name("engine.js")
+    script = Path(__file__).with_name("js") / "engine_test.js"
+    out = subprocess.run(["node", str(script), str(engine)], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr

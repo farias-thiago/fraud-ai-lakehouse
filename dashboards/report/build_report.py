@@ -1,7 +1,11 @@
-"""Render the "Risk Intelligence" report: a static, self-contained HTML snapshot of the dashboard.
+"""Render the "Risk Intelligence" report: an interactive, self-contained HTML snapshot of the fraud lakehouse.
 
-It runs the dashboard's own SQL (dashboards/queries.py) on a SQL warehouse through the Databricks CLI, so every
-number matches the AI/BI dashboard, and writes one HTML file with inline SVG charts, a light and a dark theme.
+The page carries small datasets pulled from the warehouse (a transaction cube, one row per triaged alert, one row
+per customer message, the extraction errors) and recomputes every KPI and chart in the browser as filters change:
+filter bars, Power BI-style cross-filtering on click and tooltips (engine.js, spec.js, Apache ECharts embedded).
+
+Before writing the page, the default view is computed in Node with the same JavaScript and compared with the SQL
+numbers of the AI/BI dashboard (dashboards/queries.py); any difference stops the build.
 
     python dashboards/report/build_report.py --warehouse-id <id> [--profile <cli profile>]
 
@@ -13,27 +17,79 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from queries import DATASETS, TEST, G  # noqa: E402
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from queries import DATASETS, READABLE_REASON, RULE, TEST, G  # noqa: E402
 
-OUT = Path(__file__).with_name("risk-intelligence.html")
+OUT = HERE / "risk-intelligence.html"
+ECHARTS = HERE / "vendor" / "echarts-6.1.0.min.js"
+ENGINE, SPEC = HERE / "engine.js", HERE / "spec.js"
+OPS = "fraud_lakehouse.ops"
+assert TEST == "step > 600", "the window definitions below assume the test window starts after step 600"
 
-EXTRA = {
+WINDOW = "CASE WHEN step > 600 THEN 'test' WHEN step > 500 THEN 'validation' ELSE 'train' END"
+BAND = """CASE WHEN amount < 1e3 THEN 1 WHEN amount < 1e4 THEN 2 WHEN amount < 1e5 THEN 3
+  WHEN amount < 1e6 THEN 4 WHEN amount < 1e7 THEN 5 ELSE 6 END"""
+LATEST_DISPUTE = f"prompt_id = (SELECT max_by(prompt_id, extracted_at) FROM {G}.dispute_extraction)"
+
+# datasets embedded in the page
+CUBES = {
+    "tx": f"""
+SELECT CAST(date(event_ts) AS STRING) AS day, {WINDOW} AS win, type, {BAND} AS band,
+  CASE WHEN is_alert THEN {READABLE_REASON} ELSE 'n/a' END AS reason,
+  CAST(is_alert AS INT) AS alert, is_fraud AS fraud, CAST({RULE} AS INT) AS rule,
+  count(*) AS n, CAST(sum(amount) AS DOUBLE) AS amount
+FROM {G}.scored_transactions GROUP BY ALL""",
+    "triage": f"""
+SELECT split(t.prompt_id, '@')[0] AS prompt, t.risk_level AS risk, t.recommended_action AS action,
+  t.score, t.is_fraud AS fraud, CAST(t.amount AS DOUBLE) AS amount,
+  CAST(size(t.ungrounded_evidence) > 0 AS INT) AS ungrounded, CAST(t.error IS NOT NULL AS INT) AS failed,
+  CAST(date(s.event_ts) AS STRING) AS day, s.type
+FROM {G}.alert_triage t JOIN {G}.scored_transactions s USING (transaction_id)
+WHERE t.{TEST}""",
+    "msg": f"""
+SELECT e.language, coalesce(e.claim_type, 'NONE') AS claim, CAST(e.is_dispute AS INT) AS is_dispute,
+  CAST(date(e.received_at) AS STRING) AS day,
+  coalesce(m.match_status, CASE WHEN e.is_dispute THEN 'NO_MATCH' ELSE 'N/A' END) AS match,
+  CAST(f.dispute_id IS NOT NULL AS INT) AS report, CAST(coalesce(f.model_missed, false) AS INT) AS missed,
+  CAST(NOT e.amount_grounded OR NOT e.date_grounded AS INT) AS ungrounded
+FROM (SELECT * FROM {G}.dispute_extraction WHERE {LATEST_DISPUTE}) e
+LEFT JOIN {G}.dispute_matches m USING (dispute_id)
+LEFT JOIN {G}.feedback_labels f USING (dispute_id)""",
+    "evalc": f"""
+SELECT split(e.prompt_id, '@')[0] AS prompt, f.field, e.language, count(*) AS n, CAST(sum(1 - f.ok) AS INT) AS errors
+FROM {G}.dispute_extraction e
+JOIN {OPS}.dispute_truth t USING (dispute_id)
+LATERAL VIEW inline(array(
+  named_struct('field', 'Amount', 'ok', CASE WHEN (t.written_amount IS NULL AND coalesce(e.amount_value, e.claimed_amount) IS NULL)
+    OR abs(coalesce(e.amount_value, e.claimed_amount) - t.written_amount) <= 0.005 * t.written_amount + 0.01
+    THEN 1 ELSE 0 END),
+  named_struct('field', 'Date', 'ok', CASE WHEN (NOT t.states_date AND e.transaction_date IS NULL)
+    OR (t.states_date AND e.transaction_date = date_add(DATE'2025-01-01', CAST(floor((t.step - 1) / 24) AS INT)))
+    THEN 1 ELSE 0 END),
+  named_struct('field', 'Claim type', 'ok', CASE WHEN e.claim_type = t.claim_type THEN 1 ELSE 0 END)
+)) f
+WHERE e.prompt_id NOT LIKE 'dispute-v1%'
+GROUP BY ALL""",
+}
+STATIC = {
     "windows": f"""
-SELECT CASE WHEN step > 600 THEN 'test' ELSE 'validation' END AS win,
-  min(date(event_ts)) AS first_day, max(date(event_ts)) AS last_day
-FROM {G}.scored_transactions WHERE step > 500 GROUP BY 1""",
-    "matches": f"""
-SELECT count(*) AS disputes, count_if(match_status <> 'NO_MATCH') AS matched FROM {G}.dispute_matches""",
+SELECT {WINDOW} AS win, CAST(min(date(event_ts)) AS STRING) AS first_day, CAST(max(date(event_ts)) AS STRING) AS last_day
+FROM {G}.scored_transactions GROUP BY 1""",
+    "latest_prompt": f"SELECT split(max_by(prompt_id, triaged_at), '@')[0] AS p FROM {G}.alert_triage",
+    "matches": f"SELECT count(*) AS disputes, count_if(match_status <> 'NO_MATCH') AS matched FROM {G}.dispute_matches",
     "volume": f"SELECT count(*) AS transactions FROM {G}.scored_transactions",
 }
-assert TEST == "step > 600", "the window query above assumes the test window starts after step 600"
+# SQL numbers the default view must reproduce, plus the unfiltered blocks
+REFERENCE = ["cmp", "llm_cmp", "disp_kpi", "dq", "llm_runs"]
 
 
 # ── warehouse ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -48,7 +104,7 @@ def run_sql(sql: str, warehouse: str, profile: str | None) -> list[dict]:
     if r["status"]["state"] != "SUCCEEDED":
         raise RuntimeError(f"{r['status']}\n{sql}")
     if r["manifest"].get("truncated") or r["manifest"].get("total_chunk_count", 1) > 1:
-        raise RuntimeError("result larger than one chunk; the report expects small aggregates")
+        raise RuntimeError("result larger than one chunk; the report expects small datasets")
     cols = r["manifest"]["schema"]["columns"]
     return [
         {c["name"]: cast(v, c["type_name"]) for c, v in zip(cols, row, strict=True)}
@@ -63,7 +119,15 @@ def cast(value: str | None, kind: str):
         return int(value)
     if kind in {"DOUBLE", "FLOAT", "DECIMAL"}:
         return float(value)
+    if kind == "BOOLEAN":
+        return value == "true"
     return value
+
+
+def columnar(rows: list[dict]) -> dict:
+    """Rows → {cols, rows}: the page stays small and the engine rebuilds objects once."""
+    cols = list(rows[0]) if rows else []
+    return {"cols": cols, "rows": [[r[c] for c in cols] for r in rows]}
 
 
 # ── formatting (pure, unit-tested) ──────────────────────────────────────────────────────────────────────────────
@@ -79,13 +143,13 @@ def pct(x: float, places: int = 1) -> str:
 
 
 def rel_change(value: float, base: float) -> str:
-    """'↓ 64.5%' style relative change of value against base."""
+    """'↓ 64.5%' style relative change of value against base (same rule as fmt.rel in engine.js)."""
     ch = value / base - 1
     return f"{'↑' if ch >= 0 else '↓'} {abs(ch) * 100:.1f}%"
 
 
 def pts_change(value: float, base: float) -> str:
-    """'↑ 11.8 pp' style difference between two shares."""
+    """'↑ 11.8 pp' style difference between two shares (same rule as fmt.pts in engine.js)."""
     d = (value - base) * 100
     return f"{'↑' if d >= 0 else '↓'} {abs(d):.1f} pp"
 
@@ -104,55 +168,26 @@ def window_label(first: str, last: str) -> str:
     )
 
 
-def spark_points(values: list[float], w: int = 260, h: int = 52, pad: int = 4) -> str:
-    lo, hi = min(values), max(values)
-    span = (hi - lo) or 1
-    step = w / (len(values) - 1)
-    return " ".join(
-        f"{i * step:.1f},{pad + (hi - v) / span * (h - 2 * pad):.1f}" for i, v in enumerate(values)
-    )
+def close(a: float | None, b: float | None, tol: float = 1e-9) -> bool:
+    if a is None or b is None:
+        return a is b
+    return math.isclose(a, b, rel_tol=tol, abs_tol=1e-9)
 
 
-def nice_ticks(top: float, n: int = 4) -> list[float]:
-    raw = top / n
-    mag = 10 ** (len(str(int(raw))) - 1)
-    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
-    return [step * i for i in range(n + 1)] if step * n >= top else [step * i for i in range(n + 2)]
-
-
-# ── components ──────────────────────────────────────────────────────────────────────────────────────────────────
-
-
-def kpi(label: str, value: str, delta: str, tone: str, note: str, spark: list[float] | None = None) -> str:
-    svg = ""
-    if spark:
-        svg = (
-            '<svg class="spark" viewBox="0 0 260 52" preserveAspectRatio="none" aria-hidden="true">'
-            f'<polyline points="{spark_points(spark)}" fill="none" stroke="var(--accent)" stroke-width="2.5" '
-            'vector-effect="non-scaling-stroke"/></svg><small>daily, validation and test</small>'
-        )
-    return (
-        f'<article class="kpi"><span>{escape(label)}</span><strong>{escape(value)}</strong>'
-        f'<div class="delta {tone}">{escape(delta)}</div><small>{escape(note)}</small>{svg}</article>'
-    )
+# ── static blocks (not filtered) ────────────────────────────────────────────────────────────────────────────────
 
 
 def bars(rows: list[tuple[str, float, str, str]], top: float | None = None) -> str:
-    """rows: (label, value, shown text, css color var)."""
     top = top or max(v for _, v, _, _ in rows) or 1
-    out = []
-    for label, v, shown, colour in rows:
-        out.append(
+    return (
+        '<div class="bars">'
+        + "".join(
             f'<div class="barrow"><span>{escape(label)}</span><div class="track">'
-            f'<i style="width:{max(v, 0) / top * 100:.2f}%;background:var(--{colour})"></i></div>'
-            f"<b>{escape(shown)}</b></div>"
+            f'<i style="width:{max(v, 0) / top * 100:.2f}%;background:var(--{colour})"></i></div><b>{escape(shown)}</b></div>'
+            for label, v, shown, colour in rows
         )
-    return f'<div class="bars">{"".join(out)}</div>'
-
-
-def panel(title: str, sub: str, body: str, insight: str = "") -> str:
-    ins = f'<div class="insight">{insight}</div>' if insight else ""
-    return f'<article class="panel"><h3>{escape(title)}</h3><p>{escape(sub)}</p>{body}{ins}</article>'
+        + "</div>"
+    )
 
 
 def table(head: list[str], rows: list[list[str]]) -> str:
@@ -161,456 +196,184 @@ def table(head: list[str], rows: list[list[str]]) -> str:
     return f'<div class="tablewrap"><table><thead><tr>{th}</tr></thead><tbody>{tr}</tbody></table></div>'
 
 
-def daily_chart(days: list[str], series: list[tuple[list[float], str]], kind: str, title: str) -> str:
-    """Line (several series) or bar (one series) chart over days, on a 700x245 canvas."""
-    x0, x1, y0, y1 = 44, 684, 205, 12
-    ticks = nice_ticks(max(max(s) for s, _ in series))
-    top = ticks[-1]
-    sy = lambda v: y0 - v / top * (y0 - y1)  # noqa: E731
-    parts = []
-    for t in ticks:
-        parts.append(f'<path d="M{x0} {sy(t):.1f}H{x1}" stroke="var(--border)"/>')
-        parts.append(f'<text x="{x0 - 9}" y="{sy(t) + 4:.1f}" text-anchor="end">{t:,.0f}</text>')
-    n = len(days)
-    if kind == "bar":
-        slot = (x1 - x0) / n
-        sx = lambda i: x0 + slot * i + slot / 2  # noqa: E731
-    else:
-        sx = lambda i: x0 + (x1 - x0) * i / (n - 1)  # noqa: E731
-    for i, d in enumerate(days):
-        if i % 7 == 0 and n - 1 - i >= 3 or i == n - 1:
-            parts.append(f'<text x="{sx(i):.1f}" y="230" text-anchor="middle">{day_label(d)}</text>')
-    if kind == "bar":
-        values, colour = series[0]
-        w = (x1 - x0) / n - 3
-        for i, v in enumerate(values):
-            parts.append(
-                f'<rect x="{sx(i) - w / 2:.1f}" y="{sy(v):.1f}" width="{w:.1f}" height="{y0 - sy(v):.1f}" rx="2" '
-                f'fill="var(--{colour})"><title>{day_label(days[i])}: {v:,.0f}</title></rect>'
-            )
-    else:
-        for values, colour in series:
-            pts = " ".join(f"{sx(i):.1f},{sy(v):.1f}" for i, v in enumerate(values))
-            parts.append(
-                f'<polyline points="{pts}" fill="none" stroke="var(--{colour})" stroke-width="2.5"/>'
-            )
-    return f'<svg class="chart" viewBox="0 0 700 245" role="img" aria-label="{escape(title)}">{"".join(parts)}</svg>'
+def runs_html(runs: list[dict]) -> str:
+    def when(ts: str) -> str:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M UTC")
+
+    return table(
+        ["Run", "Prompt", "Alerts", "Ungrounded", "Errors", "Seconds", "Input tokens / alert", "Output tokens / alert"],
+        [[when(r["started_at"]), r["prompt_version"], f"{r['rows']:,}", f"{r['ungrounded']:,}", f"{r['errors']:,}",
+          f"{r['seconds']:,.0f}", f"{r['input_tokens_per_alert']:,.0f}", f"{r['output_tokens_per_alert']:,.0f}"]
+         for r in runs],
+    )  # fmt: skip
 
 
-# ── pages ───────────────────────────────────────────────────────────────────────────────────────────────────────
-
-
-def overview(d: dict) -> str:
-    c, w = d["cmp"][0], {r["win"]: r for r in d["windows"]}
-    sc = {r["metric"]: r for r in d["scorecard"]}
-    daily_cmp = sorted(d["cmp_daily"], key=lambda r: r["day"])
-    test = window_label(w["test"]["first_day"], w["test"]["last_day"])
-    val_cost = sc["Expected cost"]["model_validation"]
-    val_caught = sc["Fraud value caught"]["model_validation"]
-    val_alerts = sc["Alerts"]["model_validation"]
-    kpis = "".join(
-        [
-            kpi(
-                "Expected cost",
-                money(c["cost_model"]),
-                f"{rel_change(c['cost_model'], c['cost_rule'])} vs rule",
-                "good" if c["cost_model"] < c["cost_rule"] else "warn",
-                f"Rule: {money(c['cost_rule'])} · Validation: {val_cost}",
-                [r["cost"] for r in daily_cmp],
-            ),
-            kpi(
-                "Fraud value caught",
-                pct(c["caught_model"]),
-                f"{pts_change(c['caught_model'], c['caught_rule'])} vs rule",
-                "good" if c["caught_model"] > c["caught_rule"] else "warn",
-                f"Rule: {pct(c['caught_rule'])} · Validation: {val_caught}",
-                [r["value_caught"] for r in daily_cmp],
-            ),
-            kpi(
-                "Alerts raised",
-                f"{c['alerts_model']:,}",
-                f"{rel_change(c['alerts_model'], c['alerts_rule'])} vs rule",
-                "warn" if c["alerts_model"] > c["alerts_rule"] else "good",
-                f"Rule: {c['alerts_rule']:,} · Validation: {val_alerts}",
-                [r["alerts"] for r in daily_cmp],
-            ),
-        ]
-    )
-    rec, prec = sc["Recall (frauds flagged)"], sc["Precision (alerts that are fraud)"]
-    num = lambda s: float(s.rstrip("%")) / 100  # noqa: E731
-    cost_panel = panel(
-        "Expected cost comparison",
-        "Missed fraud value + $25 per alert · test window",
-        bars(
-            [
-                ("Champion model", c["cost_model"], money(c["cost_model"]), "accent"),
-                ("Full-balance rule", c["cost_rule"], money(c["cost_rule"]), "mutedbar"),
-            ]
-        ),
-        f"<b>{money(c['cost_rule'] - c['cost_model'])}</b> lower expected cost than the rule",
-    )
-    quality = panel(
-        "Detection quality",
-        "Test window · model vs rule",
-        bars(
-            [
-                ("Model recall", num(rec["model_test"]), rec["model_test"], "accent"),
-                ("Rule recall", num(rec["rule_test"]), rec["rule_test"], "mutedbar"),
-                ("Model precision", num(prec["model_test"]), prec["model_test"], "accent"),
-                ("Rule precision", num(prec["rule_test"]), prec["rule_test"], "mutedbar"),
-            ],
-            top=1,
-        ),
-        "The rule flags more frauds by count but misses the largest ones, so it costs more",
-    )
-    daily = sorted(d["daily"], key=lambda r: r["day"])
-    days = [r["day"] for r in daily]
-    flags = panel(
-        "Fraud cases vs model flags",
-        "Frauds per day and the ones the model flagged · the gap is what it misses",
-        '<div class="legend"><i></i> Model flags <i class="gray"></i> Fraud cases</div>'
-        + daily_chart(
-            days,
-            [([r["fraud_cases"] for r in daily], "mutedbar"), ([r["fraud_caught"] for r in daily], "accent")],
-            "line",
-            "Fraud cases and model flags per day",
-        ),
-    )
-    reasons = sorted(d["reasons"], key=lambda r: -r["alerts"])
-    shap = panel(
-        "Top SHAP reasons",
-        "Alerts by the feature that pushed the score most",
-        bars([(r["reason"], r["alerts"], f"{r['alerts']:,}", "accent") for r in reasons]),
-    )
-    per_day = panel(
-        "Fraud cases per day",
-        "About 250 a day all month while legit volume drops after Jan 17",
-        daily_chart(days, [([r["fraud_cases"] for r in daily], "accent")], "bar", "Fraud cases per day"),
-    )
-    dq_rows = sorted(d["dq"], key=lambda r: -r["failed_share"])
+def dq_html(dq: list[dict]) -> str:
     readable = {
         "positive_amount (hard: quarantined)": "Positive amount (hard, quarantined)",
         "orig_balance_consistent (soft)": "Origin balance consistency (soft)",
         "dest_balance_consistent (soft)": "Destination balance consistency (soft)",
     }
-    dq = panel(
-        "Data quality rules",
-        "Share of rows failing each rule · soft rules only warn",
-        bars(
-            [
-                (
-                    readable.get(r["rule"], r["rule"]),
-                    r["failed_share"],
-                    f"{pct(r['failed_share'])} · {r['failed_rows']:,} rows",
-                    "warn" if "soft" in r["rule"] else "mutedbar",
-                )
-                for r in dq_rows
-            ],
-            top=1,
-        ),
+    rows = sorted(dq, key=lambda r: -r["failed_share"])
+    return bars(
+        [(readable.get(r["rule"], r["rule"]), r["failed_share"], f"{pct(r['failed_share'])} · {r['failed_rows']:,} rows",
+          "warn" if "soft" in r["rule"] else "mutedbar") for r in rows],
+        top=1,
+    )  # fmt: skip
+
+
+# ── page shells ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def panel(title: str, sub: str, body: str, wide: bool = False) -> str:
+    return f'<article class="panel{" wide" if wide else ""}"><h3>{escape(title)}</h3><p>{escape(sub)}</p>{body}</article>'
+
+
+def chart(cid: str, height: int = 280) -> str:
+    return f'<div class="echart" id="{cid}" style="height:{height}px"></div>'
+
+
+def ai_note(text: str) -> str:
+    return f'<div class="ai"><b>AI in the pipeline</b><p>{text}</p></div>'
+
+
+def page(pid: str, eyebrow: str, title: str, sub: str, body: str, ai: str = "", filters: bool = True) -> str:
+    return (
+        f'<section id="{pid}" class="page"><header><div class="eyebrow">{eyebrow}</div>'
+        f"<h1>{escape(title)}</h1><p>{escape(sub)}</p></header>{ai_note(ai) if ai else ''}"
+        f"{'<div class=filters></div>' if filters else ''}{body}</section>"
     )
-    score = panel(
-        "Model vs full-balance rule",
-        "Test and validation windows",
-        table(
-            ["Metric", "Model · test", "Rule · test", "Model · validation", "Rule · validation"],
-            [
-                [r["metric"], r["model_test"], r["rule_test"], r["model_validation"], r["rule_validation"]]
-                for r in sorted(d["scorecard"], key=lambda r: r["ord"])
-            ],
-        ),
-    )
+
+
+def kpi_row(*ids: str) -> str:
+    return '<div class="kpis">' + "".join(f'<article class="kpi" id="{i}"></article>' for i in ids) + "</div>"
+
+
+def overview(d: dict) -> str:
+    w = {r["win"]: r for r in d["windows"]}
     n = d["volume"][0]["transactions"]
+    body = (
+        kpi_row("k_cost", "k_caught", "k_alerts")
+        + '<div class="grid">'
+        + panel("Expected cost comparison", "Missed fraud value + $25 per alert · current filters", chart("c_cost", 170))
+        + panel("Detection quality", "Model vs rule · current filters", chart("c_quality", 170))
+        + '</div><div class="grid">'
+        + panel("Fraud cases vs model flags", "Per day, whole month (the window filter does not apply), test window shaded · click a day", chart("c_flags"))
+        + panel("Fraud value caught by amount", "The rule misses the largest frauds · click a band", chart("c_band"))
+        + '</div><div class="grid">'
+        + panel("Top SHAP reasons", "Alerts by the feature that pushed the score most · click a reason", chart("c_reason"))
+        + panel("Alerts by type", "Only transfers and cash-outs can be fraud in PaySim · click a type", chart("c_type"))
+        + '</div><div class="grid">'
+        + panel("Model vs full-balance rule", "Test and validation windows, other filters applied", '<div id="b_scorecard"></div>')
+        + panel("Data quality rules", "Share of rows failing each rule · not affected by filters", dq_html(d["dq"]))
+        + "</div>"
+    )  # fmt: skip
     return page(
         "overview",
-        "Overview",
+        "RISK INTELLIGENCE / OVERVIEW",
         "Fraud detection",
-        f"Out-of-time test · {test} · {n / 1e6:.2f}M PaySim transactions scored by the champion LightGBM model.",
-        f'<div class="kpis">{kpis}</div><div class="grid">{cost_panel}{quality}</div>'
-        f'<div class="grid">{flags}{shap}</div><div class="grid">{per_day}{dq}</div>{score}',
+        f"Opens on the out-of-time test window ({window_label(w['test']['first_day'], w['test']['last_day'])}) · "
+        f"{n / 1e6:.2f}M PaySim transactions scored by the champion LightGBM model.",
+        body,
+        "A <b>LightGBM model scores every transaction inside the Lakeflow pipeline</b> as it lands, and SHAP names "
+        "the feature behind each alert. The threshold was chosen on validation, within a 3% alert budget, then frozen.",
     )
 
 
 def triage(d: dict) -> str:
-    c = d["llm_cmp"][0]
-    released = c["released_fraud_llm"]
-    by_score = c["released_fraud_score"]
-    kpis = "".join(
-        [
-            kpi(
-                "Fraud share · High + Critical",
-                pct(c["escalated_fraud_share"]),
-                f"{pts_change(c['escalated_fraud_share'], c['alert_fraud_share'])} vs all alerts",
-                "good",
-                f"All model alerts: {pct(c['alert_fraud_share'])} · {c['escalated']:,} escalated",
-            ),
-            kpi(
-                "Fraud value in released alerts",
-                money(released),
-                f"{rel_change(released, by_score)} vs score-only release",
-                "good" if released < by_score else "warn",
-                f"Same number by lowest score: {money(by_score)}",
-            ),
-            kpi(
-                "Ungrounded answers",
-                pct(c["ungrounded_rate"], 0 if c["ungrounded_rate"] == 0 else 1),
-                f"in {c['triaged']:,} alerts" if c["ungrounded_rate"] else f"none in {c['triaged']:,} alerts",
-                "good" if c["ungrounded_rate"] == 0 else "warn",
-                f"Failed calls: {pct(c['error_rate'], 0 if c['error_rate'] == 0 else 1)}",
-            ),
-        ]
-    )
-    order = sorted(d["llm_actions"], key=lambda r: r["ord"])
-    tone = {"MONITOR": "warn", "RELEASE": "mutedbar"}
-    actions = panel(
-        "Fraud share by recommended action",
-        "Calibration: how much of each action is really fraud",
-        bars(
-            [
-                (
-                    r["recommended_action"].replace("_", " ").capitalize().replace(" and ", " & "),
-                    r["fraud_share"],
-                    f"{pct(r['fraud_share'])} of {r['alerts']:,}",
-                    tone.get(r["recommended_action"], "accent"),
-                )
-                for r in order
-            ],
-            top=1,
-        ),
-    )
-    through = panel(
-        "Fraud value let through",
-        f"Releasing the same number of alerts · {pct(c['released_share'], 0)} of alerts",
-        bars(
-            [
-                ("LLM release", released, money(released), "accent"),
-                ("Lowest model scores", by_score, money(by_score), "mutedbar"),
-            ]
-        ),
-        f"<b>{money(by_score - released)}</b> less fraud value released",
-    )
-    runs = d["llm_runs"]
-
-    def when(ts: str) -> str:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M UTC")
-
-    run_table = panel(
-        "LLM triage runs",
-        "ops.llm_calls · newest first",
-        table(
-            [
-                "Run",
-                "Prompt",
-                "Alerts",
-                "Ungrounded",
-                "Errors",
-                "Seconds",
-                "Input tokens / alert",
-                "Output tokens / alert",
-            ],
-            [
-                [
-                    when(r["started_at"]),
-                    r["prompt_version"],
-                    f"{r['rows']:,}",
-                    f"{r['ungrounded']:,}",
-                    f"{r['errors']:,}",
-                    f"{r['seconds']:,.0f}",
-                    f"{r['input_tokens_per_alert']:,.0f}",
-                    f"{r['output_tokens_per_alert']:,.0f}",
-                ]
-                for r in runs
-            ],
-        ),
-    )
-    grounding = panel(
-        "Grounding across prompt runs",
-        "Ungrounded answers / alerts, from the run log",
-        bars(
-            [
-                (
-                    f"{r['prompt_version']} · {r['rows']:,} alerts",
-                    r["ungrounded"] / r["rows"],
-                    pct(r["ungrounded"] / r["rows"], 2 if r["ungrounded"] else 0),
-                    "warn" if r["ungrounded"] else "accent",
-                )
-                for r in runs
-            ]
-        ),
-    )
+    body = (
+        kpi_row("k_esc", "k_rel", "k_ground")
+        + '<div class="grid">'
+        + panel("Fraud share by recommended action", "Calibration: how much of each action is really fraud · click an action", chart("c_action"))
+        + panel("Alerts by risk level", "Risk level the LLM assigned · click a level", chart("c_risk"))
+        + '</div><div class="grid">'
+        + panel("Fraud value let through", "Released by the LLM vs the same number with the lowest model scores", chart("c_released", 170))
+        + panel("Ungrounded answers by prompt version", "Answers citing a field outside their context · click a version", chart("c_prompt", 220))
+        + "</div>"
+        + panel("LLM triage runs", "ops.llm_calls, newest first · not affected by filters", '<div id="b_runs"></div>', wide=True)
+    )  # fmt: skip
     return page(
         "triage",
-        "Triage",
+        "RISK INTELLIGENCE / TRIAGE",
         "LLM alert triage",
-        "ai_query answers in a JSON schema from the model's features and SHAP reasons, never the balances or the label.",
-        f'<div class="kpis">{kpis}</div><div class="grid">{actions}{through}</div>{run_table}{grounding}',
+        "Every alert of the test window, triaged by each prompt version; v4 is the one in production.",
+        body,
+        "An <b>LLM triages every alert inside the pipeline</b> (Databricks ai_query with a JSON schema): it reads the "
+        "model's features and SHAP reasons, never the balances or the label, and returns a risk level, a pattern, an "
+        "action and the evidence for it. Answers citing a field outside that context are flagged as ungrounded.",
     )
 
 
 def disputes(d: dict) -> str:
-    k, m = d["disp_kpi"][0], d["matches"][0]
-    kpis = "".join(
-        [
-            kpi(
-                "Transaction match rate",
-                pct(m["matched"] / m["disputes"]),
-                f"{m['matched']:,} of {m['disputes']:,} disputes",
-                "good",
-                "Matched by customer, date and amount",
-            ),
-            kpi(
-                "Disputes extracted",
-                f"{k['disputes']:,}",
-                f"{pct(k['disputes'] / k['messages'])} of messages",
-                "good",
-                f"{k['messages']:,} messages received · {pct(k['ungrounded_rate'], 0)} ungrounded",
-            ),
-            kpi(
-                "Reports the model missed",
-                f"{k['reports_model_missed']:,}",
-                f"{pct(k['reports_model_missed'] / k['fraud_reports'])} sent to investigation",
-                "warn",
-                f"{k['fraud_reports']:,} fraud reports in total",
-            ),
-        ]
-    )
-    claims = sorted(d["disp_claims"], key=lambda r: -r["messages"])
-    claim_panel = panel(
-        "Customer claim types",
-        "All four languages · extracted by the LLM",
-        bars(
-            [
-                (
-                    r["claim_type"].replace("_", " ").capitalize(),
-                    r["messages"],
-                    f"{r['messages']:,}",
-                    "mutedbar" if r["claim_type"] == "NOT_A_DISPUTE" else "accent",
-                )
-                for r in claims
-            ]
-        ),
-    )
-    ev = {(r["prompt_version"], r["field"]): r["error_rate"] for r in d["disp_eval"]}
-    old, new = ev[("dispute-v2", "Amount")], ev[("dispute-v3", "Amount")]
-    amount = panel(
-        "Amount extraction error",
-        "Synthetic ground truth · prompt comparison",
-        bars(
-            [
-                ("dispute-v2 · LLM converts", old, pct(old, 2), "mutedbar"),
-                ("dispute-v3 · tested parser", new, pct(new, 2), "accent"),
-            ]
-        ),
-        f"<b>{pct(old, 2)} → {pct(new, 2)}</b> once code converts the amount",
-    )
-    fields = ["Amount", "Date", "Claim type"]
-    field_table = panel(
-        "Extraction error by field",
-        "Error rate against the synthetic ground truth, per prompt version",
-        table(
-            ["Field", "dispute-v2", "dispute-v3"],
-            [[f, pct(ev[("dispute-v2", f)], 2), pct(ev[("dispute-v3", f)], 2)] for f in fields],
-        ),
-    )
+    body = (
+        kpi_row("k_match", "k_disp", "k_missed")
+        + '<div class="grid">'
+        + panel("Customer claim types", "Extracted by the LLM, all languages · click a claim type", chart("c_claim"))
+        + panel("Messages by language", "Language detected by the LLM · click a language", chart("c_lang"))
+        + '</div><div class="grid">'
+        + panel("Match status", "Disputes matched to a transaction in SQL · click a status", chart("c_match"))
+        + panel("Amount extraction error", "Synthetic ground truth by prompt version · follows the language filter", chart("c_amount", 170))
+        + "</div>"
+        + panel("Extraction error by field", "Error rate against the synthetic ground truth · follows the language filter", '<div id="b_fields"></div>', wide=True)
+    )  # fmt: skip
     return page(
         "disputes",
-        "Disputes",
+        "RISK INTELLIGENCE / DISPUTES",
         "Customer disputes",
-        "Free-text claims in four languages extracted by ai_query and matched to transactions in SQL. "
-        "Fraud reports the model missed go to investigation, not straight into retraining.",
-        f'<div class="kpis">{kpis}</div><div class="grid">{claim_panel}{amount}</div>{field_table}',
+        "Free-text messages in four languages; fraud reports the model missed go to investigation, not straight into retraining.",
+        body,
+        "An <b>LLM extracts each dispute inside the pipeline</b>: claim type, amount (copied as written; a tested "
+        "parser converts it), date and language, with each value checked against the message text. SQL then matches "
+        "the dispute to a transaction by customer, date and amount.",
     )
 
 
-def guide(d: dict) -> str:
+def guide(d: dict, generated: str) -> str:
     w = {r["win"]: r for r in d["windows"]}
     test = window_label(w["test"]["first_day"], w["test"]["last_day"])
     val = window_label(w["validation"]["first_day"], w["validation"]["last_day"])
     steps = [
-        (
-            "01 / DETECT",
-            "LightGBM",
-            "Scores every PaySim transaction inside the pipeline and explains each alert with SHAP.",
-        ),
-        (
-            "02 / PRIORITIZE",
-            "LLM triage",
-            "Reads the model's features and SHAP reasons and recommends an action for each alert.",
-        ),
-        (
-            "03 / INVESTIGATE",
-            "Customer disputes",
-            "Extracts claims from free text in four languages and matches them to transactions in SQL.",
-        ),
-    ]
+        ("01 / DETECT", "LightGBM", "Scores every PaySim transaction inside the pipeline and explains each alert with SHAP."),
+        ("02 / PRIORITIZE", "LLM triage", "Reads the model's features and SHAP reasons and recommends an action for each alert."),
+        ("03 / INVESTIGATE", "Customer disputes", "Extracts claims from free text in four languages and matches them to transactions in SQL."),
+    ]  # fmt: skip
     cards = "".join(
         f'<div class="step"><small>{escape(k)}</small><b>{escape(t)}</b><span>{escape(x)}</span></div>'
         for k, t, x in steps
     )
     terms = [
-        (
-            "Expected cost",
-            "Fraud value the model misses plus $25 for every alert an analyst reviews. It is a modeled evaluation "
-            "cost used to choose the threshold and compare policies, not realized savings.",
-        ),
-        (
-            "Fraud value caught",
-            "Share of the total fraud amount that was flagged. Different from recall, which counts fraud cases: "
-            "missing one large fraud costs more than missing many small ones.",
-        ),
-        (
-            "Recall and precision",
-            "Recall is the share of fraud cases flagged; precision is the share of alerts that are fraud. The rule "
-            "wins on both by count, yet the model catches more fraud value and costs less.",
-        ),
-        (
-            "Full-balance rule",
-            "The strongest simple baseline: flag a transfer or cash-out that moves the whole origin balance. PaySim "
-            "splits large frauds into 10M transfers that do not empty the account, which is what the rule misses.",
-        ),
-        (
-            "Threshold and alert budget",
-            "The score threshold is the lowest-cost point within an alert budget of 3% of scored transactions, chosen "
-            "on the validation window and then frozen for the test.",
-        ),
-        (
-            "Evaluation windows",
-            f"Train Jan 1–21, validation {val}, out-of-time test {test}. Model metrics use the test window only; "
-            "the daily charts on the overview cover the whole month, so their early days are in-sample for the model.",
-        ),
-        (
-            "Grounding and LLM recommendations",
-            "An answer is ungrounded when it cites a field that is not in its context. The LLM sees the model's "
-            "features and SHAP reasons, never the balances or the label. Its recommendations are not executed actions, "
-            "and zero ungrounded answers in this sample does not guarantee future runs.",
-        ),
-        (
-            "Released alerts",
-            "Alerts the LLM recommends releasing. The comparison releases the same number of alerts with the lowest "
-            "model scores, so both policies remove the same review workload.",
-        ),
-        (
-            "Soft vs hard data quality rules",
-            "The hard rule (positive amount) quarantines failing rows. Soft rules (balance consistency) only warn: "
-            "PaySim balances often do not add up, so a warning rate is not an incident rate.",
-        ),
-        (
-            "Disputes and investigation",
-            "The LLM copies the amount as written and a tested parser converts it; SQL matches each dispute by "
-            "customer, date and amount. Fraud reports on transactions the model did not flag go to investigation: "
-            "customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are.",
-        ),
-        (
-            "Colors",
-            "Teal is the model or the current prompt, gray what it is compared with, amber a warning. Arrows give the "
-            "direction of every change, so no meaning depends on color alone.",
-        ),
-        (
-            "Data and scope",
-            "PaySim is a public synthetic mobile-money dataset; disputes are synthetic with a known ground truth. This "
-            f"page is a snapshot of the warehouse on {d['generated']}, not live monitoring.",
-        ),
-    ]
+        ("Filters and cross-filtering", "Each page has its own filters. Clicking a bar or a point filters the rest of "
+         "the page, as in Power BI; the clicked chart keeps all its categories and highlights the selection. Click again "
+         "to clear, Ctrl/⌘-click to select several. The chips under the filter bar show what is applied."),
+        ("Expected cost", "Fraud value the model misses plus $25 for every alert an analyst reviews. It is a modeled "
+         "evaluation cost used to choose the threshold and compare policies, not realized savings."),
+        ("Fraud value caught", "Share of the total fraud amount that was flagged. Different from recall, which counts "
+         "fraud cases: missing one large fraud costs more than missing many small ones."),
+        ("Recall and precision", "Recall is the share of fraud cases flagged; precision is the share of alerts that are "
+         "fraud. The rule wins on both by count, yet the model catches more fraud value and costs less."),
+        ("Full-balance rule", "The strongest simple baseline: flag a transfer or cash-out that moves the whole origin "
+         "balance. PaySim splits large frauds into 10M transfers that do not empty the account, which is what the rule misses."),
+        ("Threshold and alert budget", "The score threshold is the lowest-cost point within an alert budget of 3% of "
+         "scored transactions, chosen on the validation window and then frozen for the test."),
+        ("Evaluation windows", f"Train Jan 1–21, validation {val}, out-of-time test {test}. The overview opens on the "
+         "test window; choosing train shows in-sample numbers, which flatter the model."),
+        ("Top SHAP reason", "Only alerts have one, so the reason filter applies to the alert charts (reasons and types) "
+         "and leaves cost, recall and fraud value untouched."),
+        ("Grounding and LLM recommendations", "An answer is ungrounded when it cites a field that is not in its "
+         "context. The LLM sees the model's features and SHAP reasons, never the balances or the label. Its "
+         "recommendations are not executed actions, and zero ungrounded answers in this sample does not guarantee future runs."),
+        ("Released alerts", "Alerts the LLM recommends releasing. The comparison releases the same number of alerts "
+         "with the lowest model scores, recomputed for whatever is filtered, so both policies remove the same workload."),
+        ("Soft vs hard data quality rules", "The hard rule (positive amount) quarantines failing rows. Soft rules "
+         "(balance consistency) only warn: PaySim balances often do not add up, so a warning rate is not an incident rate."),
+        ("Disputes and investigation", "The LLM copies the amount as written and a tested parser converts it; SQL "
+         "matches each dispute by customer, date and amount. Fraud reports on transactions the model did not flag go to "
+         "investigation: customer reports are noisy labels (friendly fraud), so they are not used for retraining as they are."),
+        ("Colors", "Teal is the model or the current prompt, gray what it is compared with, amber a warning. Arrows give "
+         "the direction of every change, so no meaning depends on color alone."),
+        ("Data and scope", "PaySim is a public synthetic mobile-money dataset; disputes are synthetic with a known "
+         f"ground truth. This page is a snapshot of the warehouse on {generated}, not live monitoring."),
+    ]  # fmt: skip
     items = "".join(
         f"<details open><summary>{escape(t)}</summary><p>{escape(x)}</p></details>" for t, x in terms
     )
@@ -620,54 +383,52 @@ def guide(d: dict) -> str:
         '<input id="search" type="search" placeholder="Search definitions..." aria-label="Search definitions">'
         f'<div id="terms">{items}</div><p id="noterm" hidden>No definition matches.</p></article>'
     )
-    return page(
-        "guide",
-        "Information & rules",
-        "Information & rules",
-        "How the evaluation works, what each metric means and where its limits are.",
-        body,
-        eyebrow="KNOWLEDGE / METHODOLOGY",
-    )
-
-
-def page(pid: str, crumb: str, title: str, sub: str, body: str, eyebrow: str | None = None) -> str:
-    return (
-        f'<section id="{pid}" class="page"><header>'
-        f'<div class="eyebrow">{eyebrow or "RISK INTELLIGENCE / " + crumb.upper()}</div>'
-        f"<h1>{escape(title)}</h1><p>{escape(sub)}</p></header>{body}</section>"
-    )
+    return page("guide", "KNOWLEDGE / METHODOLOGY", "Information & rules",
+                "How the evaluation works, what each metric means and how to use the filters.", body, filters=False)  # fmt: skip
 
 
 CSS = """*{box-sizing:border-box}
 :root{--bg:#0c1418;--surface:#142126;--border:#293a40;--text:#edf3f2;--muted:#9bacb2;--accent:#2ab5a0;--mutedbar:#5d6d76;--warn:#c8933f}
 body.light{--bg:#eef3f2;--surface:#fff;--border:#d5e0de;--text:#172c31;--muted:#52686e;--accent:#00806b;--mutedbar:#8b9da4;--warn:#996014}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}
-aside{position:fixed;inset:0 auto 0 0;width:238px;background:var(--surface);border-right:1px solid var(--border);padding:25px 16px;display:flex;flex-direction:column;gap:12px}
+aside{position:fixed;inset:0 auto 0 0;width:238px;background:var(--surface);border-right:1px solid var(--border);padding:25px 16px;display:flex;flex-direction:column;gap:12px;z-index:5}
 .brand{font-size:19px;font-weight:750;line-height:1.2;margin:0 8px 24px}.brand small{display:block;font-size:11px;letter-spacing:2px;color:var(--accent);margin-top:10px}
 nav{display:grid;gap:6px}
-button{font:inherit;color:var(--muted);background:none;border:1px solid transparent;border-radius:7px;padding:12px;text-align:left;cursor:pointer}
-button:hover,button.active{background:var(--bg);color:var(--text);border-color:var(--border)}button.active{border-left:3px solid var(--accent)}
+nav button,#theme{font:inherit;color:var(--muted);background:none;border:1px solid transparent;border-radius:7px;padding:12px;text-align:left;cursor:pointer}
+nav button:hover,nav button.active,#theme:hover{background:var(--bg);color:var(--text);border-color:var(--border)}nav button.active{border-left:3px solid var(--accent)}
 .bottom{margin-top:auto}.bottom small{line-height:1.6}
 main{margin-left:238px;padding:28px 36px;max-width:1900px}
-.top{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:28px;color:var(--muted);font-size:13px}.top b{color:var(--accent)}
-header{margin-bottom:24px}h1{font-size:34px;letter-spacing:-1.1px;margin:4px 0 6px}p{color:var(--muted);margin:0;font-size:14px}
+.top{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:28px;color:var(--muted);font-size:13px}
+header{margin-bottom:18px}h1{font-size:34px;letter-spacing:-1.1px;margin:4px 0 6px}p{color:var(--muted);margin:0;font-size:14px}
 .eyebrow{font-size:11px;letter-spacing:2px;color:var(--accent);font-weight:700}
-.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:20px}
-.kpi,.panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:22px;min-width:0}
+.ai{border:1px solid var(--border);border-left:3px solid var(--accent);background:var(--surface);border-radius:10px;padding:12px 16px;margin-bottom:16px}
+.ai>b{display:block;font-size:10.5px;letter-spacing:2px;text-transform:uppercase;color:var(--accent);margin-bottom:4px}.ai p{color:var(--text);font-size:14px}.ai p b{color:var(--accent);font-weight:650}
+.filters{position:sticky;top:0;z-index:4;background:var(--bg);padding:10px 0 8px;margin-bottom:12px;border-bottom:1px solid var(--border)}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.fl{position:relative;font-size:13px}.ddb{display:flex;gap:8px;align-items:center;font:inherit;font-size:13px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 11px;cursor:pointer}
+.ddb span{color:var(--muted)}.ddb b{font-weight:600}
+.ddp{display:none;position:absolute;top:calc(100% + 4px);left:0;min-width:210px;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,.25);z-index:6}
+.ddp.open{display:block}.opt{display:flex;gap:8px;align-items:center;width:100%;padding:6px 8px;border-radius:5px;cursor:pointer;color:var(--text);font:inherit;font-size:13px;background:none;border:0;text-align:left}
+.opt:hover{background:var(--bg)}.opt.all{color:var(--accent);font-weight:600}.opt input{accent-color:var(--accent)}
+.range{display:flex;gap:6px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:4px 8px}.range span{color:var(--muted)}.range i{color:var(--muted);font-style:normal}
+.range input{font:inherit;font-size:12.5px;color:var(--text);background:transparent;border:0;color-scheme:dark}body.light .range input{color-scheme:light}
+.reset{font:inherit;font-size:13px;color:var(--muted);background:none;border:1px dashed var(--border);border-radius:7px;padding:7px 11px;cursor:pointer;margin-left:auto}.reset:hover{color:var(--text)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;min-height:24px;align-items:center}.hint{font-size:12px;color:var(--muted)}
+.chip{display:inline-flex;gap:6px;align-items:center;font-size:12px;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--text);border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);border-radius:999px;padding:3px 4px 3px 10px}
+.chip button{font:inherit;font-size:11px;color:var(--muted);background:none;border:0;cursor:pointer;padding:0 5px}.chip button:hover{color:var(--text)}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:16px}
+.kpi,.panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px 22px;min-width:0}
 .kpi:first-child{border-top:3px solid var(--accent)}.kpi>span{font-weight:600;color:var(--muted);font-size:15px}
-.kpi strong{display:block;font-size:clamp(34px,3.4vw,48px);letter-spacing:-1.7px;line-height:1.25;margin:12px 0}
-.delta{font-size:14px;font-weight:650;margin-bottom:7px;color:var(--muted)}.good{color:var(--accent)}.warn{color:var(--warn)}
-small{color:var(--muted);font-size:12px}.spark{width:100%;height:48px;margin-top:15px;display:block}
+.kpi strong{display:block;font-size:clamp(32px,3.2vw,46px);letter-spacing:-1.7px;line-height:1.2;margin:10px 0}
+.delta{font-size:14px;font-weight:650;margin-bottom:6px;color:var(--muted)}.good{color:var(--accent)}.warn{color:var(--warn)}
+small{color:var(--muted);font-size:12px}.spark{width:100%;height:44px;margin-top:12px;display:block}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}.panel{margin-bottom:16px}.grid .panel{margin:0}
-h3{font-size:18px;margin:0 0 4px;letter-spacing:-.3px}
-.bars{display:grid;gap:20px;margin:25px 0 10px}
+h3{font-size:17px;margin:0 0 3px;letter-spacing:-.3px}.echart{width:100%;margin-top:12px}
+.bars{display:grid;gap:18px;margin:22px 0 6px}
 .barrow{display:grid;grid-template-columns:minmax(105px,1.25fr) minmax(50px,1fr) 128px;gap:12px;align-items:center;font-size:13px}.barrow b{text-align:right;font-size:14px}
 .track{height:12px;background:var(--border);border-radius:3px;overflow:hidden}.track i{display:block;height:100%;border-radius:3px}
-.insight{border-top:1px solid var(--border);margin-top:24px;padding-top:15px;color:var(--muted)}.insight b{color:var(--accent);font-size:23px;margin-right:8px}
-.chart{width:100%;margin-top:15px}.chart text{fill:var(--muted);font-size:12px}
-.legend{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;margin-top:14px}.legend i{width:12px;height:3px;background:var(--accent)}.legend .gray{background:var(--mutedbar);margin-left:12px}
-.tablewrap{overflow:auto;margin-top:20px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}
-th,td{padding:13px 12px;text-align:right;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;background:var(--bg)}th:first-child,td:first-child{text-align:left}
+.tablewrap{overflow:auto;margin-top:16px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:13px}
+th,td{padding:10px 8px;text-align:right;border-bottom:1px solid var(--border)}th{color:var(--muted);font-size:12px;background:var(--bg)}th:first-child,td:first-child{text-align:left}
 .page[hidden]{display:none}
 .navlabel{font-size:10.5px;letter-spacing:2px;color:var(--muted);font-weight:700;margin:14px 10px 2px}
 .badge{border:1px solid var(--border);border-radius:5px;padding:3px 8px;font-size:10.5px;letter-spacing:1.5px;font-weight:700;color:var(--text);margin-right:10px}
@@ -677,38 +438,77 @@ th,td{padding:13px 12px;text-align:right;border-bottom:1px solid var(--border)}t
 details{border-bottom:1px solid var(--border);padding:14px 0}details p{margin-top:8px;font-size:13.5px}
 summary{cursor:pointer;font-weight:650;font-size:14px}summary::marker{color:var(--accent)}
 @media(max-width:1000px){aside{width:190px}main{margin-left:190px;padding:24px}.grid,.steps{grid-template-columns:1fr}.kpi{padding:16px}}
-@media(max-width:720px){aside{position:static;width:auto;padding:14px}.brand{margin:0}.brand small{display:none}nav{display:flex;overflow:auto}nav button{white-space:nowrap}.bottom,.navlabel{display:none}main{margin:0;padding:16px}.kpis{grid-template-columns:1fr}.top{margin-bottom:16px}h1{font-size:28px}}"""
+@media(max-width:720px){aside{position:static;width:auto;padding:14px}.brand{margin:0}.brand small{display:none}nav{display:flex;overflow:auto}nav button{white-space:nowrap}.bottom,.navlabel{display:none}main{margin:0;padding:16px}.kpis{grid-template-columns:1fr}.top{margin-bottom:16px}h1{font-size:28px}.reset{margin-left:0}}"""
 
-JS = """const buttons=[...document.querySelectorAll("[data-page]")];
-function show(id){document.querySelectorAll(".page").forEach(p=>p.hidden=p.id!==id);buttons.forEach(b=>{b.classList.toggle("active",b.dataset.page===id);b.setAttribute("aria-current",b.dataset.page===id?"page":"false")});}
+BOOT = """const SPEC=makeSpec(DATA,ReportEngine.core);const app=ReportEngine.mount(DATA,SPEC);
+const buttons=[...document.querySelectorAll("[data-page]")];
+function show(id){document.querySelectorAll(".page").forEach(p=>p.hidden=p.id!==id);buttons.forEach(b=>{b.classList.toggle("active",b.dataset.page===id);b.setAttribute("aria-current",b.dataset.page===id?"page":"false")});if(SPEC.pages[id])app.show(id);scrollTo(0,0)}
 buttons.forEach(b=>b.onclick=()=>show(b.dataset.page));
-const q=new URLSearchParams(location.search);show(q.get("page")||"overview");
+const q=new URLSearchParams(location.search);
 const t=document.querySelector("#theme");
 function label(){t.textContent=document.body.classList.contains("light")?"☾  Dark mode":"☼  Light mode"}
 if(q.get("theme")==="light")document.body.classList.add("light");label();
-t.onclick=()=>{document.body.classList.toggle("light");label()};
+t.onclick=()=>{document.body.classList.toggle("light");label();app.renderAll()};
+show(q.get("page")||"overview");
 const s=document.querySelector("#search");
 s.oninput=()=>{const v=s.value.trim().toLowerCase();let n=0;
 document.querySelectorAll("#terms details").forEach(e=>{const hit=e.textContent.toLowerCase().includes(v);e.hidden=!hit;n+=hit});
 document.querySelector("#noterm").hidden=n>0};"""
 
+CHECK = """const {core}=require(process.argv[2]);const {makeSpec}=require(process.argv[3]);
+const DATA=JSON.parse(require("fs").readFileSync(process.argv[4],"utf8"));const SPEC=makeSpec(DATA,core);const out={};
+for(const [pid,page] of Object.entries(SPEC.pages)){const st=core.defaults(page);
+for(const k of page.kpis||[])out[k.id]=k.compute(core.getter(DATA,page,st,k),core).raw}
+process.stdout.write(JSON.stringify(out));"""
 
-def render(d: dict, generated: str) -> str:
+
+def default_view(data: dict) -> dict:
+    """Run the page's own JavaScript in Node on the default filters and return every KPI's raw values."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data_path, check = Path(tmp) / "data.json", Path(tmp) / "check.js"
+        data_path.write_text(json.dumps(data))
+        check.write_text(CHECK)
+        out = subprocess.run(["node", str(check), str(ENGINE), str(SPEC), str(data_path)],
+                             capture_output=True, text=True, check=True).stdout  # fmt: skip
+    return json.loads(out)
+
+
+def expected_view(ref: dict) -> dict:
+    """The same KPIs from the SQL of the AI/BI dashboard."""
+    c, t, k, m = ref["cmp"][0], ref["llm_cmp"][0], ref["disp_kpi"][0], ref["matches"][0]
+    return {
+        "k_cost": {"model": c["cost_model"], "rule": c["cost_rule"]},
+        "k_caught": {"model": c["caught_model"], "rule": c["caught_rule"]},
+        "k_alerts": {"model": c["alerts_model"], "rule": c["alerts_rule"]},
+        "k_esc": {"escalated": t["escalated_fraud_share"], "all": t["alert_fraud_share"]},
+        "k_rel": {"llm": t["released_fraud_llm"], "score": t["released_fraud_score"]},
+        "k_ground": {"ungrounded": t["ungrounded_rate"], "failed": t["error_rate"]},
+        "k_match": {"matched": m["matched"], "disputes": m["disputes"]},
+        "k_disp": {"disputes": k["disputes"], "messages": k["messages"]},
+        "k_missed": {"missed": k["reports_model_missed"], "reports": k["fraud_reports"]},
+    }
+
+
+def mismatches(actual: dict, expected: dict) -> list[str]:
+    return [
+        f"{kpi}.{key}: page {actual.get(kpi, {}).get(key)} vs SQL {v}"
+        for kpi, vals in expected.items()
+        for key, v in vals.items()
+        if not close(actual.get(kpi, {}).get(key), v)
+    ]
+
+
+def render(data: dict, ref: dict, generated: str) -> str:
     def buttons(items):
         return "".join(f'<button data-page="{p}">{icon} &nbsp; {label}</button>' for p, icon, label in items)
 
     nav = (
         '<div class="navlabel">ANALYTICS</div>'
-        + buttons(
-            [
-                ("overview", "◫", "Fraud detection"),
-                ("triage", "◇", "LLM triage"),
-                ("disputes", "▤", "Customer disputes"),
-            ]
-        )
+        + buttons([("overview", "◫", "Fraud detection"), ("triage", "◇", "LLM triage"), ("disputes", "▤", "Customer disputes")])
         + '<div class="navlabel">KNOWLEDGE</div>'
         + buttons([("guide", "ⓘ", "Information & rules")])
-    )
+    )  # fmt: skip
+    payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -718,25 +518,10 @@ def render(d: dict, generated: str) -> str:
         "</div></aside><main>"
         f'<div class="top"><span><span class="badge">EVALUATION SNAPSHOT</span>{generated} · Not live monitoring</span>'
         '<button id="theme"></button></div>'
-        f"{overview(d)}{triage(d)}{disputes(d)}{guide(d | {'generated': generated})}"
-        f"</main><script>{JS}</script></body></html>\n"
+        f"{overview(ref)}{triage(ref)}{disputes(ref)}{guide(ref, generated)}</main>"
+        f"<script>{ECHARTS.read_text()}</script><script>{ENGINE.read_text()}</script><script>{SPEC.read_text()}</script>"
+        f"<script>const DATA={payload};</script><script>{BOOT}</script></body></html>\n"
     )
-
-
-NEEDED = [
-    "cmp",
-    "cmp_daily",
-    "scorecard",
-    "daily",
-    "reasons",
-    "dq",
-    "llm_cmp",
-    "llm_actions",
-    "llm_runs",
-    "disp_kpi",
-    "disp_claims",
-    "disp_eval",
-]
 
 
 def main() -> None:
@@ -745,11 +530,25 @@ def main() -> None:
     a.add_argument("--profile", help="Databricks CLI profile (default: the CLI's own default)")
     a.add_argument("--out", type=Path, default=OUT)
     args = a.parse_args()
-    data = {name: run_sql(DATASETS[name][1], args.warehouse_id, args.profile) for name in NEEDED}
-    data |= {name: run_sql(sql, args.warehouse_id, args.profile) for name, sql in EXTRA.items()}
+    sql = lambda q: run_sql(q, args.warehouse_id, args.profile)  # noqa: E731
+    ref = {name: sql(DATASETS[name][1]) for name in REFERENCE} | {name: sql(q) for name, q in STATIC.items()}
     generated = datetime.now(UTC).strftime("%b %d, %Y").replace(" 0", " ")
-    args.out.write_text(render(data, generated))
-    print(f"wrote {args.out} ({args.out.stat().st_size / 1e3:.0f} KB)")
+    cubes = {name: sql(q) for name, q in CUBES.items()}
+    data = {
+        "datasets": {name: columnar(rows) for name, rows in cubes.items()},
+        "static": {
+            "windows": {r["win"]: r for r in ref["windows"]},
+            "latest_prompt": ref["latest_prompt"][0]["p"],
+            "reasons": sorted({r["reason"] for r in cubes["tx"] if r["reason"] != "n/a"}),
+            "claims": sorted({r["claim"] for r in cubes["msg"]}),
+            "runs_html": runs_html(ref["llm_runs"]),
+        },
+    }
+    bad = mismatches(default_view(data), expected_view(ref))
+    if bad:
+        raise SystemExit("default view does not reproduce the SQL numbers:\n  " + "\n  ".join(bad))
+    args.out.write_text(render(data, ref, generated))
+    print(f"wrote {args.out} ({args.out.stat().st_size / 1e6:.1f} MB); default view = SQL on all 9 KPIs")
 
 
 if __name__ == "__main__":
